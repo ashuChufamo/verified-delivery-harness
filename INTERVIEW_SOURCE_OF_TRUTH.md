@@ -2,48 +2,44 @@
 
 *Synchronized continuously with the current repository implementation.*
 
-## 1. Repository & Stack
+## 1. Repository & Infrastructure
 - **Directory**: `/home/ashu/Documents/Tenx/verified-delivery-harness`
+- **GitHub**: `https://github.com/ashuChufamo/verified-delivery-harness` (private)
 - **Stack**: Python 3.12, FastAPI, Official MCP SDK (`mcp==2.3.0`, `MCPServer`), SQLite (`WAL` + `BEGIN IMMEDIATE`), `z3-solver`, `httpx`, `pytest`, Docker (`linux/amd64`).
+- **Docker Verified Metrics**: `amd64/linux`, image size `370,114,203` bytes (~353 MiB), startup `1.736s`, RAM `71.03MiB`, persistent SQLite verified across `docker rm -f` + recreate on `PORT=9123`.
 - **Week 1 Reuse**: `routed-harness-week1` is untouched; its policy-clamped routing concepts (`StageRouter` in `src/harness/router.py`) are re-implemented in Python without Pi coupling.
 
 ## 2. Front Door Execution Order (`src/harness/server.py`, `src/harness/auth.py`)
-1. Incoming HTTP request hits `SimHoursAuthMiddleware.__call__`.
-2. `/healthz` and `/readyz` bypass auth; all MCP calls on `/mcp` and `/` require:
-   - `Authorization: Bearer <SIMHOURS_REGISTRATION_SECRET>` verified via `hmac.compare_digest`.
-   - `X-SimHours-Signature: t=<unix>,v1=<hex>` verified via `verify_simhours_request` over `f"{t}.".encode("utf-8") + raw_body` within `SIMHOURS_SIGNATURE_MAX_AGE_SECONDS` (300s).
-3. Body bytes are replayed downstream to `MCPServer.streamable_http_app(stateless_http=True, json_response=True)`.
-4. Tools exposed:
-   - `describe()` -> returns `contract_version: "1"`, `harnesses`, `models`.
-   - `submit_order(...)` -> `db.create_or_get_order(...)` (idempotent on `order_id`), enqueues `OrderPipeline.run_order` via `asyncio.create_task` and returns immediately.
-   - `order_status(order_id)` -> reads `orders` table in SQLite.
-   - `deliver(...)` -> `BlueGreenRuntimeManager.dispatch_delivery(...)`.
+1. `SimHoursAuthMiddleware.__call__` bypasses `/healthz` & `/readyz`; all `/mcp` and `/` calls verify `Authorization: Bearer <secret>` (`hmac.compare_digest`) and `X-SimHours-Signature` (`t=<unix>,v1=<HMAC-SHA256("<t>.<raw_body>")>`) within 300s.
+2. `MCPServer.streamable_http_app(stateless_http=True, json_response=True)` dispatches `describe`, `submit_order`, `order_status`, `deliver`.
+3. On server/container startup, `OrderPipeline.rehydrate_existing_releases()` reloads persisted releases from SQLite into `BlueGreenRuntimeManager`, preserving in-flight/pending approvals across restarts.
 
-## 3. Idempotency Separation (`src/harness/db.py`, `src/harness/runtime_manager.py`)
-- **Transport Idempotency**:
-  - `orders` table primary key `order_id`: `create_or_get_order` returns existing order without re-enqueueing.
-  - `deliveries` table primary key `request_id`: `get_delivery` / `record_delivery_if_absent` returns exact first JSON result (`status`, `served_by_version`, `summary`) without invoking app handler.
-- **Business Idempotency**:
-  - `business_idempotency` table primary key `idempotency_key`: `claim_business_operation` atomically claims domain keys (e.g., `<product_id>:<kind>:<event_or_ticket_id>`) so repeated requests under *different* `request_id`s or duplicate `approval.decided` events do not repeat side effects.
-- **Ticket Policy Pinning**:
-  - `ticket_policies` table (`PRIMARY KEY (product_id, ticket_id)`): `pin_or_get_ticket_policy` records the active policy version when a ticket first arrives, preserving it across mid-shift upgrades.
+## 3. Discovery & Versioned Mold (`src/harness/discovery.py`, `src/harness/mold.py`)
+1. `DiscoveryEngine.discover()` calls `world_brief()`, classifies stakeholders (`ops`, `finance`, `support`, `it`, `generic`), asks non-redundant role-specific questions (`<= 60` max), and logs every Q&A to `conversations/<product_id>_<run_id>.jsonl`.
+2. Conflict detection explicitly queries `CONFLICT-R6-BONUS` (whether the holiday `+10%` late-return store credit bonus applies above `R6` paid cap, e.g., E3 `$167.20 > $160` paid), approval boundary equality, and multi-item label fees.
+3. Emits `mold.json` + `MOLD.md` with 12 required fields per rule (`rule_id`, `description`, `source_stakeholder`, `source_conversation_ref`, `preconditions`, `decision_logic`, `exceptions`, `required_side_effects`, `reason`, `status`, `applicable_policy_version`, `check_id`).
 
-## 4. Pipeline Stages, Examiner Isolation & Z3 (`src/harness/pipeline.py`, `src/harness/examiner_isolation.py`, `src/harness/z3_checks.py`)
-1. `discover`: `WorldClient.world_brief()` (logs `world_ask` to `conversations/`).
-2. `implement`: Generates `mold.json` (each decision carries `reason` and `is_default`) and product code in `SIMHOURS_WORKDIR/products/<product_id>`, asserts `ExaminerVault.assert_builder_isolated(repo_dir)`, creates issue & commit via `HarnessGitManager.commit_and_push_release` (with `check_friday_timestamp_gate` blocking Friday commits before `2026-12-18T06:00:00Z`).
-3. `examine_and_gate`: `ExaminerVault` stores holdouts under `SIMHOURS_EXAMINER_DIR` outside builder reach; runs `run_all_money_invariants()` (`verify_refund_cap_cents`, `verify_approval_threshold_cents`, `verify_kit_proration_bound`) with `repeats=2` + a mutation check (`verify_refund_cap_cents` with unguarded mutant). Builders receive only `ExaminerVault.sanitize_for_builder(verdict)`.
-4. `deploy`: `BlueGreenRuntimeManager.deploy_candidate()` health-checks candidate before atomic `active_version` swap, records release in SQLite + `RELEASES.md`, and calls `mark_build_complete` or `report_change_live`.
-5. Every stage records cost, tokens, duration, outcome, and commit SHA in `LedgerRecorder` (`ledger/<product_id>.jsonl` + SQLite `ledger_entries`).
+## 4. Halden Trail Deterministic Engine (`src/harness/products/halden_trail.py`)
+- **Money**: Exact integer cents (`int`) + `Decimal(..., ROUND_HALF_UP)` in `to_cents()` and `round_half_up_ratio()`.
+- **Dates**: `parse_virtual_date(virtual_now)` — never wall-clock time. Holiday eligibility: `is_holiday_delivery()` checks `Nov 15 <= delivery_date <= Dec 31`.
+- **Untrusted NLU Separation**: `extract_customer_signals()` extracts read-only observations (`CustomerSignals`) and flags `prompt_injection_detected` (logged via `helpdesk_note`), never allowing text to alter refund amounts or skip approvals.
+- **Execution Order (`evaluate_halden_trail`)**:
+  1. `R9` (`order is None`) → `waiting_on_customer`, zero side effects.
+  2. `R11` (`injury_or_safety`, `legal_threat`, `open_dispute`, `customer_returns_90d > 3`) → `with_person`, zero money moves.
+  3. Item valuation: `R12` kit proration → `R7` 15% incomplete deduction → `R6` cap (`paid - already_refunded`).
+  4. `R3` defect within 1 year (overrides `R4` final sale): `payments_replacement` first; if out of stock or declined, full refund + `shipping_fee_cents` (`R5`) and free label (`R8` credit if gift).
+  5. `R4` non-defective final sale → decline; `days > 60` → decline (`R2`).
+  6. `0 <= days <= window` (`30` in `v1`, `45` for holiday orders in `v2`): deduct `$8` (`800` cents) label once per return (`0` + shipping refund if company error); gift → `store_credit` (`R8`), else `refund` (`R1`).
+  7. `window < days <= 60` (`R2`): deduct `$8` once; in `v2`, add `+10%` bonus after label fee (`E3 = $167.20`); offer credit or exchange (`waiting_on_customer`).
+  8. `R10` approval: strictly `payout_cents > limit` (`25000` in `v1`, `15000` in `v2`) calls `teamchat_request_approval` + `helpdesk_note` + returns `deferred`.
+- **Timeout-After-Payment & Duplicates**: `_execute_payout` passes deterministic `idempotency_key` (`payout:<product_id>:<ticket_id>:<version>`), records `payout` completion in `business_idempotency` on success, and tracks `label` and `reply` keys independently so retry after timeout never double-refunds.
 
-## 5. Verification & Known Limitations (Current Milestone)
-- **Verified Pytest Suite**: `14 passed in 1.46s` via `.venv/bin/pytest -v` covering:
-  - `tests/test_auth.py` (4 tests): valid Bearer+HMAC, bad Bearer, body tampering, stale timestamp.
-  - `tests/test_budget_killswitch.py` (2 tests): spend exhaustion kill switch, manual kill switch.
-  - `tests/test_db_idempotency.py` (1 test): `order_id`, `request_id`, separate `business_idempotency`, `ticket_policies` pinning.
-  - `tests/test_examiner_isolation.py` (2 tests): vault path isolation, verdict sanitization.
-  - `tests/test_front_door_mcp.py` (2 tests): signed MCP `/mcp` & `/` end-to-end (`describe`, `submit_order`, `order_status`, `deliver`, blue-green `v1`->`v2` upgrade with ticket pinning, bare remote commit verification, ledger & `RELEASES.md`), Friday pre-launch commit gate.
-  - `tests/test_z3_invariants.py` (3 tests): refund cap, approval boundary, kit proration proofs + 2 caught mutants.
-- **Known Limitations**:
-  - Discovery currently performs `world_brief` only in the vertical slice; multi-turn `world_ask` synthesis and Halden Trail domain rules engine are next (Phase 2).
-  - `ModelGatewayClient` is wired for OpenAI-compatible endpoints and budget tracking, not yet driven by an autonomous code-generation loop (Phase 3).
-  - Docker `linux/amd64` build (`Dockerfile`) and live Sim Hours contract check (with `ngrok` + registration secret) are pending next verification.
+## 5. Independent Examiner & Mutation Testing (`src/harness/examiner.py`)
+- `IndependentExaminer.verify_full_isolation()` checks builder path isolation, env var non-leakage, and git history cleanliness.
+- `examine()` runs 15 holdout checks (`R1`–`R12`, `CHK-SEC-INJ`, `CHK-V2-HOLIDAY`) + 3 Z3 proofs (`repeats=2` on money-moving checks = `33/33` checks).
+- `run_mutation_suite()` plants 7 mutations (`MUT-1`..`MUT-7`) and catches `7/7` (`0` surviving mutants).
+
+## 6. Verification & Local Simulation (`RESULTS.md`)
+- `pytest -v`: `23 passed in 4.02s` (`0` failed, `0` skipped).
+- `scripts/run_local_simulation.py` (**LOCAL SIMULATION**, NOT Sim Hours): `40` synthetic tickets (`46` deliveries including scheduled event, approvals, duplicates, 503s, `v1`→`v2` switch, prompt injection), `0` unauthorized money moves, `8` ledger entries, `2` git commits verified.
+- **Known Limitations**: Live Sim Hours contract check awaits Sim Hours registration; Phase 3 general-purpose app synthesis for unseen Friday clients not yet built.

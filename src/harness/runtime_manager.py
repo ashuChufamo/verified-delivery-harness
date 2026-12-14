@@ -54,7 +54,10 @@ class BlueGreenRuntimeManager:
         handler: DeliveryHandler,
         health_check_fn: Callable[[], Awaitable[bool]] | None = None,
     ) -> DeploymentSlot:
-        """Start candidate version beside live version, health-check it, then atomically cut over."""
+        """Start candidate version beside live version, health-check it, then atomically cut over.
+
+        If health_check_fn returns False or raises, the previous live version remains untouched.
+        """
         slot = DeploymentSlot(
             product_id=product_id,
             version=version,
@@ -68,7 +71,7 @@ class BlueGreenRuntimeManager:
         # Health-check BEFORE touching live traffic pointer (Blue stays live!)
         is_healthy = True if health_check_fn is None else await health_check_fn()
         if not is_healthy:
-            raise RuntimeError(f"Candidate {product_id}@{version} failed pre-switch health check")
+            raise RuntimeError(f"Candidate {product_id}@{version} failed pre-switch health check; kept previous version live")
         slot.healthy = True
 
         async with self._lock:
@@ -77,6 +80,32 @@ class BlueGreenRuntimeManager:
             state.active_version = version
 
         return slot
+
+    def rehydrate_slot(
+        self,
+        *,
+        product_id: str,
+        version: str,
+        commit_sha: str,
+        repo_url: str,
+        mold: dict[str, Any],
+        handler: DeliveryHandler,
+        is_live: bool,
+    ) -> None:
+        """Re-register an existing persisted release into memory after a server/container restart."""
+        slot = DeploymentSlot(
+            product_id=product_id,
+            version=version,
+            commit_sha=commit_sha,
+            repo_url=repo_url,
+            mold=mold,
+            handler=handler,
+            healthy=True,
+        )
+        state = self._products.setdefault(product_id, ProductRouterState(product_id=product_id))
+        state.slots[version] = slot
+        if is_live or state.active_version is None:
+            state.active_version = version
 
     def get_active_version(self, product_id: str) -> str | None:
         state = self._products.get(product_id)

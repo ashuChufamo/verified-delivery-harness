@@ -183,7 +183,12 @@ def build_mcp_server(
     return mcp
 
 
-def create_app(config: HarnessConfig | None = None) -> FastAPI:
+def create_app(
+    config: HarnessConfig | None = None,
+    *,
+    service_caller_factory: Any = None,
+    health_check_override: Any = None,
+) -> FastAPI:
     cfg = config or HarnessConfig.from_env()
     cfg.ensure_dirs()
 
@@ -203,7 +208,10 @@ def create_app(config: HarnessConfig | None = None) -> FastAPI:
         examiner_vault=examiner_vault,
         git_manager=git_manager,
         runtime_manager=runtime_manager,
+        service_caller_factory=service_caller_factory,
+        health_check_override=health_check_override,
     )
+    pipeline.rehydrate_existing_releases()
 
     mcp_server = build_mcp_server(
         config=cfg,
