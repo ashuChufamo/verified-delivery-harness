@@ -160,7 +160,7 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
             "kind": "change",
             "product_id": "halden-trail",
             "client_name": "Halden Trail",
-            "request_text": "Holiday policy update",
+            "request_text": "Holiday policy update: Orders delivered Nov 15 to Dec 31 get 45 days for a full refund. Store credit for late returns gets a 10% bonus after the label fee. Approval limit drops to $150.",
             "world": {},
             "virtual_now": "2026-12-14T12:00:00Z",
         }

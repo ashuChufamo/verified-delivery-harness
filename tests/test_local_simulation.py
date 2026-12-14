@@ -12,5 +12,5 @@ def test_local_40_ticket_simulation(tmp_path: Path):
     assert report["deliveries_served"] == 46
     assert report["v1_ticket_deliveries"] == 20
     assert report["v2_ticket_deliveries"] == 20
-    assert report["ledger_entries"] == 8  # 4 stages x 2 releases
+    assert report["ledger_entries"] == 10  # 5 stages x 2 releases
     assert len(report["releases"]) == 2

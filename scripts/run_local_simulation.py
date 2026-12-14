@@ -303,7 +303,7 @@ def run_local_simulation(root_dir: Path | None = None) -> dict[str, Any]:
                 "kind": "change",
                 "product_id": "halden-trail",
                 "client_name": "Halden Trail",
-                "request_text": "Holiday returns policy change",
+                "request_text": "Our holiday returns policy starts now. Orders delivered from Nov 15 to Dec 31 get 45 days for a full refund. Store credit for late returns gets a 10% bonus after the label fee. Approval limit drops to $150.",
                 "world": {},
                 "virtual_now": "2026-12-14T12:00:00Z",
             },

@@ -653,7 +653,7 @@ def test_restart_while_approval_pending_and_failed_deployment_rollback(tmp_path:
                 "kind": "change",
                 "product_id": "halden-trail",
                 "client_name": "Halden Trail",
-                "request_text": "Holiday change",
+                "request_text": "Holiday change: Orders delivered Nov 15 to Dec 31 get 45 days for a full refund. 10% bonus on store credit after label fee. Approval limit drops to $150.",
                 "world": {},
                 "virtual_now": "2026-12-14T12:00:00Z",
             },

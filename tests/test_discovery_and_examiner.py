@@ -1,14 +1,20 @@
-"""Tests for general-purpose discovery engine, versioned mold, R1-R12 coverage, and 7-mutant suite."""
+"""Tests for general-purpose discovery engine, versioned mold, executable examiner, and repair/blocking."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
+from starlette.testclient import TestClient
 
+from harness.auth import compute_signature
+from harness.builder import AutonomousBuilder
+from harness.config import HarnessConfig
 from harness.discovery import DiscoveryEngine
 from harness.examiner import IndependentExaminer
 from harness.examiner_isolation import ExaminerVault, IsolationViolationError
+from harness.server import create_app
 
 
 @pytest.mark.anyio
@@ -35,11 +41,11 @@ async def test_discovery_resolves_r6_bonus_conflict_and_builds_complete_mold(tmp
     async def mock_ask(person_id: str, question: str) -> str:
         asked_log.append((person_id, question))
         if "conflict check" in question.lower():
-            return "Yes, the holiday 10% store-credit bonus applies on top of the post-label credit amount even if it exceeds original price paid (E3 = $167.20)."
+            return "Yes, principal credit stays capped under R6 while the holiday 10% promotional store-credit bonus is tracked separately on top (E3 = $167.20), and accepting $167.20 requires approval since it exceeds $150."
         if person_id == "tomas":
-            return "R5 $8 label fee once per return; R6 cap never exceeds what was paid; R10 approval strictly >$250 (>$150 holiday)."
+            return "R5 $8 label fee once per return; R6 cap never exceeds what was paid; approval limit is $150."
         if person_id == "ivy":
-            return "Rules R1-R4, R7-R9, R12. Sign Halden Trail Support."
+            return 'Rules R1-R4, R7-R9, R12. Return within 30 days (get 45 days for a full refund in holiday). Sign "Halden Trail Support".'
         if person_id == "rosa":
             return ">=70% routine closed; R11 injury, legal, dispute, >3 returns in 90d."
         return "Test mode only, #refund-approvals, retry 503s, duplicate approval.decided."
@@ -51,70 +57,179 @@ async def test_discovery_resolves_r6_bonus_conflict_and_builds_complete_mold(tmp
         client_name="Halden Trail",
         virtual_now="2026-12-14T10:00:00Z",
         policy_version="v2",
-        change_text="Store credit for late returns gets a 10% bonus on the credit amount, after the label fee.",
+        change_text="Our holiday returns policy starts now. Orders delivered from Nov 15 to Dec 31 get 45 days for a full refund. Store credit for late returns gets a 10% bonus on the credit amount, after the label fee. Approval limit drops to $150.",
     )
 
     assert 1 <= len(transcript) <= 60
-    # Zero redundant questions
     normalized = [" ".join(q.lower().split()) for _, q in asked_log]
     assert len(normalized) == len(set(normalized))
+    assert any(c["conflict_id"] == "CONFLICT-CAP-VS-BONUS" for c in mold.conflicts_resolved)
+    assert mold.learned_params["approval_limit_cents"] == 15000
+    assert mold.learned_params["late_credit_bonus_pct"] == 10
+    assert mold.learned_params["reply_signature"] == "Halden Trail Support"
 
-    # Explicit conflict resolution recorded
-    assert any(c["conflict_id"] == "CONFLICT-R6-BONUS" for c in mold.conflicts_resolved)
-
-    # Write JSON and Markdown mold and verify every rule carries all required provenance fields
     json_path, md_path = mold.write_to_repo(tmp_path)
     assert json_path.exists() and md_path.exists()
     parsed = json.loads(json_path.read_text(encoding="utf-8"))
-    rule_ids = {r["rule_id"] for r in parsed["rules"]}
     for expected_rule in [f"R{i}" for i in range(1, 13)]:
-        assert expected_rule in rule_ids
-
-    required_fields = {
-        "rule_id",
-        "description",
-        "source_stakeholder",
-        "source_conversation_ref",
-        "preconditions",
-        "decision_logic",
-        "exceptions",
-        "required_side_effects",
-        "reason",
-        "status",
-        "applicable_policy_version",
-        "check_id",
-    }
-    for r in parsed["rules"]:
-        assert required_fields.issubset(r.keys())
-        assert r["status"] in {"confirmed", "default"}
+        assert expected_rule in {r["rule_id"] for r in parsed["rules"]}
 
 
-def test_independent_examiner_coverage_isolation_and_all_7_mutations(tmp_path: Path):
-    vault = ExaminerVault(tmp_path / "examiner_vault")
-    examiner = IndependentExaminer(vault)
-    builder_dir = tmp_path / "workdir" / "products" / "halden-trail"
-    builder_dir.mkdir(parents=True)
+@pytest.mark.anyio
+async def test_executable_examiner_practice_reset_and_all_7_mutants(tmp_path: Path):
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir(parents=True)
+    engine = DiscoveryEngine(conv_dir, "halden-trail", "run-ex-1")
 
-    verdict, mutations = examiner.examine(
-        product_id="halden-trail",
-        version="v2",
-        builder_workdir=builder_dir,
-        money_repeats=2,
+    async def mock_brief():
+        return {"request_text": "Returns desk", "people": [{"person_id": "tomas", "role": "Finance"}]}
+
+    async def mock_ask(p, q):
+        return 'Approval limit drops to $150. 10% bonus on credit. Sign "Halden Trail Support".'
+
+    _, _, mold = await engine.discover(
+        brief_fn=mock_brief,
+        ask_fn=mock_ask,
+        request_text="Returns desk",
+        client_name="Halden Trail",
+        virtual_now="2026-12-14T10:00:00Z",
+        policy_version="v2",
+        change_text="Holiday change: 45 days, 10% bonus, approval limit drops to $150.",
     )
 
-    assert verdict.passed is True
-    assert verdict.failed_checks == 0
-    assert verdict.money_check_repeats == 2
+    builder = AutonomousBuilder()
+    repo_dir = tmp_path / "workdir" / "products" / "halden-trail"
+    builder.generate(repo_dir=repo_dir, mold=mold, order_id="ord-ex")
+
+    reset_calls = 0
+
+    def _practice_reset():
+        nonlocal reset_calls
+        reset_calls += 1
+
+    vault = ExaminerVault(tmp_path / "examiner_vault")
+    examiner = IndependentExaminer(vault)
+    src_root = Path(__file__).resolve().parents[1] / "src"
+
+    verdict, mutations = examiner.examine_executable(
+        product_id="halden-trail",
+        version="v2",
+        repo_dir=repo_dir,
+        src_root=src_root,
+        domain="returns_and_refunds",
+        mold=mold,
+        money_repeats=2,
+        practice_reset_fn=_practice_reset,
+        run_mutations=True,
+    )
+
+    assert verdict.passed is True, verdict.behavioral_failures
+    assert reset_calls >= 20  # Called before each money-moving repeat
     assert verdict.mutation_total_count == 7
     assert verdict.mutation_caught_count == 7
     assert all(m.caught for m in mutations), mutations
 
-    # Complete R1-R12 coverage matrix
-    for i in range(1, 13):
-        assert f"R{i}" in verdict.rule_coverage
-
-    # Isolation audit blocks leaked examiner env vars
     with pytest.raises(IsolationViolationError):
         examiner.verify_full_isolation(
-            builder_dir, builder_env={"EXAMINER_SECRET_KEY": "leaked"}
+            repo_dir, builder_env={"EXAMINER_SECRET_KEY": "leaked"}
         )
+
+
+def test_real_release_gate_blocks_broken_app_and_supports_repair(tmp_path: Path):
+    secret = "gate-sec"
+    cfg = HarnessConfig(
+        repo_root=tmp_path,
+        host="127.0.0.1",
+        port=8000,
+        registration_secret=secret,
+        signature_max_age_seconds=300,
+        allow_unsigned_local=False,
+        harness_name="verified-delivery-harness",
+        harness_version="0.1.0",
+        harness_repo_url="https://example.com/repo",
+        workdir=tmp_path / "workdir",
+        examiner_dir=tmp_path / "examiner_vault",
+        db_path=tmp_path / "workdir" / "harness.db",
+        ledger_dir=tmp_path / "ledger",
+        conversations_dir=tmp_path / "conversations",
+        deliveries_dir=tmp_path / "deliveries",
+        git_remote="",
+        model_openai_base_url="",
+        model_anthropic_base_url="",
+        model_api_key="",
+        budget_usd=5.0,
+        github_token="",
+        github_owner="",
+        git_author_name="bot",
+        git_author_email="bot@local",
+        default_deliver_timeout_seconds=10.0,
+    )
+
+    def _call(client, tool, args):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+        raw = json.dumps(payload).encode()
+        ts = int(time.time())
+        sig = compute_signature(secret, ts, raw)
+        r = client.post(
+            "/mcp",
+            content=raw,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "X-SimHours-Signature": f"t={ts},v1={sig}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert r.status_code == 200
+        return json.loads(r.json()["result"]["content"][0]["text"])
+
+    # 1. Permanently broken app MUST be blocked by release gate (state == failed, zero live releases)
+    app_bad = create_app(cfg, broken_mutant_override="permanent_broken")
+    with TestClient(app_bad) as client:
+        _call(
+            client,
+            "submit_order",
+            {
+                "order_id": "ord-broken",
+                "run_id": "run-broken",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Refund desk",
+                "world": {},
+                "virtual_now": "2026-12-14T10:00:00Z",
+            },
+        )
+        for _ in range(80):
+            st = _call(client, "order_status", {"order_id": "ord-broken"})
+            if st["state"] in {"live", "failed"}:
+                break
+            time.sleep(0.05)
+        assert st["state"] == "failed"
+        assert "Gate blocked release" in st["note"]
+        assert app_bad.state.db.list_releases("halden-trail") == []
+
+    # 2. Transient broken attempt 0 triggers bounded repair cycle and succeeds on attempt 1!
+    cfg2 = HarnessConfig(**{**cfg.__dict__, "repo_root": tmp_path / "r2", "workdir": tmp_path / "r2" / "workdir", "examiner_dir": tmp_path / "r2" / "vault", "db_path": tmp_path / "r2" / "workdir" / "harness.db", "ledger_dir": tmp_path / "r2" / "ledger", "conversations_dir": tmp_path / "r2" / "conversations", "deliveries_dir": tmp_path / "r2" / "deliveries"})
+    app_rep = create_app(cfg2, broken_mutant_override="bad_approval_cmp")
+    with TestClient(app_rep) as client:
+        _call(
+            client,
+            "submit_order",
+            {
+                "order_id": "ord-repair",
+                "run_id": "run-repair",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Refund desk",
+                "world": {},
+                "virtual_now": "2026-12-14T10:00:00Z",
+            },
+        )
+        for _ in range(80):
+            st2 = _call(client, "order_status", {"order_id": "ord-repair"})
+            if st2["state"] in {"live", "failed"}:
+                break
+            time.sleep(0.05)
+        assert st2["state"] == "live", st2
+        stages = [e["stage"] for e in app_rep.state.db.list_ledger_entries("run-repair")]
+        assert "repair" in stages

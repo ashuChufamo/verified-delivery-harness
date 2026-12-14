@@ -56,7 +56,7 @@ class HarnessGitManager:
         if extra_env:
             env.update(extra_env)
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "safe.directory=*", *args],
             cwd=str(cwd),
             env=env,
             capture_output=True,

@@ -188,6 +188,7 @@ def create_app(
     *,
     service_caller_factory: Any = None,
     health_check_override: Any = None,
+    broken_mutant_override: str | None = None,
 ) -> FastAPI:
     cfg = config or HarnessConfig.from_env()
     cfg.ensure_dirs()
@@ -210,6 +211,7 @@ def create_app(
         runtime_manager=runtime_manager,
         service_caller_factory=service_caller_factory,
         health_check_override=health_check_override,
+        broken_mutant_override=broken_mutant_override,
     )
     pipeline.rehydrate_existing_releases()
 

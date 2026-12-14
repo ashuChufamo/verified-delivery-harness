@@ -1,4 +1,4 @@
-"""Background order pipeline orchestrating discovery, mold, build, isolated gate, and blue-green deploy."""
+"""Generalized autonomous order pipeline: Discover -> Analyze -> Plan -> Generate -> Test -> Examine -> Repair -> Release -> Deploy."""
 from __future__ import annotations
 
 import asyncio
@@ -8,15 +8,16 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from harness.budget import BudgetGuard
+from harness.builder import AutonomousBuilder
 from harness.config import HarnessConfig
 from harness.db import HarnessDB, utc_now_iso
 from harness.discovery import DiscoveryEngine
 from harness.examiner import IndependentExaminer
-from harness.examiner_isolation import ExaminerVault, ExaminerVerdict
+from harness.examiner_isolation import ExaminerVault
 from harness.git_ops import HarnessGitManager
 from harness.ledger import LedgerRecorder
 from harness.mold import Mold
-from harness.products.halden_trail import HaldenTrailApp
+from harness.policy_runtime import MoldDrivenApp
 from harness.router import StageRouter
 from harness.runtime_manager import BlueGreenRuntimeManager, DeliveryHandler
 from harness.world_client import WorldClient
@@ -35,7 +36,7 @@ ServiceCallerFactory = Callable[[dict[str, Any]], Callable[[str, dict[str, Any]]
 
 
 class OrderPipeline:
-    """Executes orders end-to-end in the background with ledger, checks, git, and blue-green deploy."""
+    """Executes new_product and change orders end-to-end with bounded repair and blue-green deployment."""
 
     def __init__(
         self,
@@ -50,6 +51,7 @@ class OrderPipeline:
         runtime_manager: BlueGreenRuntimeManager,
         service_caller_factory: ServiceCallerFactory | None = None,
         health_check_override: Callable[[str, str], Awaitable[bool]] | None = None,
+        broken_mutant_override: str | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -58,10 +60,12 @@ class OrderPipeline:
         self.router = router
         self.examiner_vault = examiner_vault
         self.examiner = IndependentExaminer(examiner_vault)
+        self.builder = AutonomousBuilder()
         self.git_manager = git_manager
         self.runtime_manager = runtime_manager
         self.service_caller_factory = service_caller_factory
         self.health_check_override = health_check_override
+        self.broken_mutant_override = broken_mutant_override
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def enqueue(self, order: dict[str, Any]) -> None:
@@ -86,9 +90,13 @@ class OrderPipeline:
             product_id = rel["product_id"]
             version = rel["version"]
             mold_path = self.config.workdir / "products" / product_id / "mold.json"
-            mold = json.loads(mold_path.read_text(encoding="utf-8")) if mold_path.exists() else {"product_id": product_id, "version": version}
+            mold = (
+                json.loads(mold_path.read_text(encoding="utf-8"))
+                if mold_path.exists()
+                else {"product_id": product_id, "version": version, "domain": "returns_and_refunds"}
+            )
             world_client = self._build_world_client(order["world"] or {}, product_id, rel["run_id"])
-            handler = self._build_delivery_handler(product_id, version, order, world_client)
+            handler = self._build_delivery_handler(product_id, version, mold, order, world_client)
             self.runtime_manager.rehydrate_slot(
                 product_id=product_id,
                 version=version,
@@ -113,18 +121,27 @@ class OrderPipeline:
             existing_releases = self.db.list_releases(product_id=product_id)
             version = f"v{len(existing_releases) + 1}"
 
+            # Load prior mold if this is a change order
+            prior_mold_path = self.config.workdir / "products" / product_id / "mold.json"
+            prior_mold = (
+                json.loads(prior_mold_path.read_text(encoding="utf-8"))
+                if prior_mold_path.exists() and kind == "change"
+                else None
+            )
+
             # Stage 1: Discovery
             self.budget_guard.ensure_active(run_id)
             self.db.update_order_status(
                 order_id, state="discovering", stage="discover", note="Discovering stakeholder requirements"
             )
             t0 = time.perf_counter()
-            discover_route = self.router.route_stage(stage="discover")
+            discover_route = self.router.route_stage(stage="discover", order_kind=kind)
             world_client = self._build_world_client(world_cfg, product_id, run_id)
             brief, qa_count, mold = await self._run_discovery(
                 world_client=world_client,
                 order=order,
                 version=version,
+                prior_mold=prior_mold,
             )
             self.ledger.record_stage(
                 run_id=run_id,
@@ -136,83 +153,145 @@ class OrderPipeline:
                 cost_usd=0.0,
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 outcome="ok",
-                metadata={"questions_asked": qa_count, "has_world_url": bool(world_cfg.get("mcp_url"))},
+                metadata={"questions_asked": qa_count, "domain": mold.domain, "has_world_url": bool(world_cfg.get("mcp_url"))},
             )
 
-            # Stage 2: Build / Mold + Harness-owned repo commit
+            # Stage 2: Analyze & Plan Mold
             self.budget_guard.ensure_active(run_id)
-            self.db.update_order_status(
-                order_id, state="building", stage="implement", note="Synthesizing versioned mold and deterministic app"
-            )
-            t1 = time.perf_counter()
-            mold_dict = mold.to_dict()
-
-            repo_dir, _ = self.git_manager.ensure_product_repo(product_id, client_name)
-            self.examiner_vault.assert_builder_isolated(repo_dir)
-            mold.write_to_repo(repo_dir)
-            self._write_product_files(repo_dir, product_id, version, order)
-
-            build_route = self.router.route_stage(stage="implement", is_sensitive=True)
-            is_friday = self._is_friday_scenario(client_name, order)
-            commit_rec = self.git_manager.commit_and_push_release(
-                product_id=product_id,
-                client_name=client_name,
-                run_id=run_id,
-                order_id=order_id,
-                version=version,
-                issue_title=f"[{version}] {kind}: {client_name}",
-                issue_body=f"Order `{order_id}` in run `{run_id}`.\n\nRequest:\n{order['request_text']}",
-                commit_summary=f"Build {product_id} {version}",
-                is_friday_scenario=is_friday,
-            )
+            t_plan = time.perf_counter()
+            plan_route = self.router.route_stage(stage="analyse_mold", is_sensitive=True, order_kind=kind)
+            plan = self.builder.analyze_and_plan(mold)
             self.ledger.record_stage(
                 run_id=run_id,
                 order_id=order_id,
                 product_id=product_id,
-                stage="implement",
-                harness=build_route.harness,
-                model=build_route.model.model_id,
+                stage="analyse_mold",
+                harness=plan_route.harness,
+                model=plan_route.model.model_id,
                 cost_usd=0.0,
-                duration_ms=(time.perf_counter() - t1) * 1000.0,
+                duration_ms=(time.perf_counter() - t_plan) * 1000.0,
                 outcome="ok",
-                commit_sha=commit_rec.commit_sha,
-                metadata={"issue_number": commit_rec.issue_number},
+                metadata=plan,
             )
 
-            # Stage 3: Independent Examiner & Z3 Gate (isolated from builders)
+            # Stage 3: Build + Independent Executable Examination + Bounded Repair
             self.budget_guard.ensure_active(run_id)
             self.db.update_order_status(
-                order_id, state="testing", stage="examine_and_gate", note="Running isolated holdout checks, Z3, and mutations"
+                order_id, state="building", stage="implement", note="Generating executable app from validated mold"
             )
-            t2 = time.perf_counter()
+            repo_dir, _ = self.git_manager.ensure_product_repo(product_id, client_name)
+            self.examiner_vault.assert_builder_isolated(repo_dir)
+
+            build_route = self.router.route_stage(stage="implement", is_sensitive=True, order_kind=kind)
             examine_route = self.router.route_stage(
-                stage="examine", is_sensitive=True, builder_model_id=build_route.model.model_id
+                stage="examine", is_sensitive=True, builder_model_id=build_route.model.model_id, order_kind=kind
             )
-            verdict, _mutations = self.examiner.examine(
-                product_id=product_id,
-                version=version,
-                builder_workdir=repo_dir,
-            )
+            src_root = Path(__file__).resolve().parents[1]
+            is_friday = self._is_friday_scenario(client_name, order)
+
+            max_repairs = 1 if self.broken_mutant_override else 2
+            verdict = None
+            commit_rec = None
+
+            for attempt in range(max_repairs + 1):
+                self.budget_guard.ensure_active(run_id)
+                t1 = time.perf_counter()
+                if self.broken_mutant_override == "permanent_broken":
+                    mutant_mode = "bad_approval_cmp"
+                elif attempt == 0:
+                    mutant_mode = self.broken_mutant_override
+                else:
+                    mutant_mode = None
+                self.builder.generate(
+                    repo_dir=repo_dir,
+                    mold=mold,
+                    order_id=order_id,
+                    broken_mutant_mode=mutant_mode,
+                )
+                stage_name = "implement" if attempt == 0 else "repair"
+                commit_rec = self.git_manager.commit_and_push_release(
+                    product_id=product_id,
+                    client_name=client_name,
+                    run_id=run_id,
+                    order_id=order_id,
+                    version=version,
+                    issue_title=f"[{version}] {kind}: {client_name} ({stage_name})",
+                    issue_body=f"Order `{order_id}` in run `{run_id}` (domain `{mold.domain}`).\n\nRequest:\n{order['request_text']}",
+                    commit_summary=f"{stage_name.capitalize()} {product_id} {version}",
+                    is_friday_scenario=is_friday,
+                )
+                self.ledger.record_stage(
+                    run_id=run_id,
+                    order_id=order_id,
+                    product_id=product_id,
+                    stage=stage_name,
+                    harness=build_route.harness,
+                    model=build_route.model.model_id,
+                    cost_usd=0.0,
+                    duration_ms=(time.perf_counter() - t1) * 1000.0,
+                    outcome="ok",
+                    commit_sha=commit_rec.commit_sha,
+                    metadata={"attempt": attempt, "issue_number": commit_rec.issue_number},
+                )
+
+                self.db.update_order_status(
+                    order_id,
+                    state="testing",
+                    stage="examine_and_gate",
+                    note=f"Running isolated subprocess checks, Z3, and mutations (attempt {attempt + 1})",
+                )
+                t2 = time.perf_counter()
+
+                def _practice_reset_sync() -> None:
+                    # Synchronous marker; live practice_reset invoked asynchronously before gate if world_client active
+                    return None
+
+                if world_client is not None:
+                    try:
+                        await world_client.practice_reset()
+                    except Exception:
+                        pass
+
+                verdict, _mutations = self.examiner.examine_executable(
+                    product_id=product_id,
+                    version=version,
+                    repo_dir=repo_dir,
+                    src_root=src_root,
+                    domain=mold.domain,
+                    mold=mold,
+                    money_repeats=2,
+                    practice_reset_fn=_practice_reset_sync,
+                    run_mutations=(mold.domain == "returns_and_refunds"),
+                )
+                self.ledger.record_stage(
+                    run_id=run_id,
+                    order_id=order_id,
+                    product_id=product_id,
+                    stage="examine_and_gate",
+                    harness=examine_route.harness,
+                    model=examine_route.model.model_id,
+                    cost_usd=0.0,
+                    duration_ms=(time.perf_counter() - t2) * 1000.0,
+                    outcome="passed" if verdict.passed else "failed",
+                    commit_sha=commit_rec.commit_sha,
+                    metadata={
+                        "attempt": attempt,
+                        "total_checks": verdict.total_checks,
+                        "passed_checks": verdict.passed_checks,
+                        "money_check_repeats": verdict.money_check_repeats,
+                        "mutation_caught": f"{verdict.mutation_caught_count}/{verdict.mutation_total_count}",
+                    },
+                )
+                if verdict.passed:
+                    break
+                # Stop repairing if permanently broken override is being tested as an unreleasable app
+                if self.broken_mutant_override == "permanent_broken":
+                    break
+
+            assert verdict is not None and commit_rec is not None
             if not verdict.passed:
                 sanitized = self.examiner_vault.sanitize_for_builder(verdict)
                 raise RuntimeError(f"Gate blocked release {version}: {sanitized}")
-            self.ledger.record_stage(
-                run_id=run_id,
-                order_id=order_id,
-                product_id=product_id,
-                stage="examine_and_gate",
-                harness=examine_route.harness,
-                model=examine_route.model.model_id,
-                cost_usd=0.0,
-                duration_ms=(time.perf_counter() - t2) * 1000.0,
-                outcome="passed",
-                commit_sha=commit_rec.commit_sha,
-                metadata={
-                    "total_checks": verdict.total_checks,
-                    "money_check_repeats": verdict.money_check_repeats,
-                    "mutation_caught": f"{verdict.mutation_caught_count}/{verdict.mutation_total_count}",
-                },
-            )
 
             # Stage 4: Blue-Green Deployment & Sim Hours Callback
             self.budget_guard.ensure_active(run_id)
@@ -220,8 +299,9 @@ class OrderPipeline:
                 order_id, state="deploying", stage="deploy", note=f"Starting {version} and checking health"
             )
             t3 = time.perf_counter()
-            deploy_route = self.router.route_stage(stage="deploy")
-            handler = self._build_delivery_handler(product_id, version, order, world_client)
+            deploy_route = self.router.route_stage(stage="deploy", order_kind=kind)
+            mold_dict = mold.to_dict()
+            handler = self._build_delivery_handler(product_id, version, mold_dict, order, world_client)
 
             hc_fn = None
             if self.health_check_override is not None:
@@ -243,7 +323,7 @@ class OrderPipeline:
                 "version": version,
                 "repo_url": commit_rec.repo_url,
                 "commit_sha": commit_rec.commit_sha,
-                "notes": f"Automated verified release ({kind}) for run {run_id}",
+                "notes": f"Autonomous verified release ({kind}, domain={mold.domain}) for run {run_id}",
             }
             self.db.record_release(
                 product_id=product_id,
@@ -305,6 +385,7 @@ class OrderPipeline:
         mcp_url = str(world_cfg.get("mcp_url", "")).strip()
         factory_token = str(world_cfg.get("factory_token", "")).strip()
         app_token = str(world_cfg.get("app_token", "")).strip()
+        expires_at = world_cfg.get("expires_at")
         if not mcp_url or not factory_token:
             return None
         return WorldClient(
@@ -314,6 +395,7 @@ class OrderPipeline:
             conversations_dir=self.config.conversations_dir,
             product_id=product_id,
             run_id=run_id,
+            expires_at=str(expires_at) if expires_at else None,
         )
 
     async def _run_discovery(
@@ -322,6 +404,7 @@ class OrderPipeline:
         world_client: WorldClient | None,
         order: dict[str, Any],
         version: str,
+        prior_mold: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], int, Mold]:
         engine = DiscoveryEngine(
             self.config.conversations_dir, order["product_id"], order["run_id"]
@@ -341,6 +424,7 @@ class OrderPipeline:
                 virtual_now=order["virtual_now"],
                 policy_version=version,
                 change_text=order["request_text"] if order["kind"] == "change" else None,
+                prior_mold=prior_mold,
             )
             return brief, len(transcript), mold
 
@@ -348,11 +432,13 @@ class OrderPipeline:
             brief, transcript, mold = await engine.discover(
                 brief_fn=world_client.world_brief,
                 ask_fn=world_client.world_ask,
+                list_tools_fn=world_client.list_world_tools,
                 request_text=order["request_text"],
                 client_name=order["client_name"],
                 virtual_now=order["virtual_now"],
                 policy_version=version,
                 change_text=order["request_text"] if order["kind"] == "change" else None,
+                prior_mold=prior_mold,
             )
             return brief, len(transcript), mold
         except Exception as exc:
@@ -369,6 +455,7 @@ class OrderPipeline:
                 client_name=order["client_name"],
                 virtual_now=order["virtual_now"],
                 policy_version=version,
+                prior_mold=prior_mold,
             )
             return brief, len(transcript), mold
 
@@ -377,36 +464,20 @@ class OrderPipeline:
         haystack = f"{client_name} {order.get('product_id', '')}".lower()
         return "friday" in haystack
 
-    @staticmethod
-    def _write_product_files(
-        repo_dir: Path,
-        product_id: str,
-        version: str,
-        order: dict[str, Any],
-    ) -> None:
-        app_stub = repo_dir / "app.py"
-        app_stub.write_text(
-            f'"""Generated product runtime for {product_id} ({version})."""\n'
-            "from harness.products.halden_trail import evaluate_halden_trail, extract_customer_signals, PolicyConfig\n"
-            f'VERSION = "{version}"\n'
-            f'ORDER_ID = "{order["order_id"]}"\n'
-            "POLICY = PolicyConfig.for_version(VERSION)\n",
-            encoding="utf-8",
-        )
-
     def _build_delivery_handler(
         self,
         product_id: str,
         version: str,
+        mold: dict[str, Any],
         order: dict[str, Any],
         world_client: WorldClient | None,
     ) -> DeliveryHandler:
         if self.service_caller_factory is not None:
             caller = self.service_caller_factory(order)
-            app = HaldenTrailApp(
+            app = MoldDrivenApp(
                 db=self.db,
                 product_id=product_id,
-                policy_version=version,
+                mold=mold,
                 call_service=caller,
             )
             return app.handle_delivery
@@ -415,10 +486,10 @@ class OrderPipeline:
             async def _live_call(tool: str, args: dict[str, Any]) -> Any:
                 return await world_client.call_tool(tool, args, use_app_token=True)
 
-            app = HaldenTrailApp(
+            app = MoldDrivenApp(
                 db=self.db,
                 product_id=product_id,
-                policy_version=version,
+                mold=mold,
                 call_service=_live_call,
             )
             return app.handle_delivery

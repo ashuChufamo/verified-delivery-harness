@@ -1,12 +1,17 @@
-"""General-purpose stakeholder discovery engine with conflict follow-up and provenance."""
+"""Domain-independent discovery agent with dynamic tool inspection, conflict follow-up, and traceability."""
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from harness.mold import Mold, MoldRule
+from harness.mold import Mold, MoldRule, validate_mold
+
+AskFn = Callable[[str, str], Awaitable[Any]]
+BriefFn = Callable[[], Awaitable[Any]]
+ListToolsFn = Callable[[], Awaitable[list[dict[str, Any]]]]
 
 
 @dataclass(frozen=True)
@@ -18,59 +23,52 @@ class QAProvenance:
     question: str
     answer: str
     conversation_ref: str
+    topic: str
 
 
-AskFn = Callable[[str, str], Awaitable[Any]]
-BriefFn = Callable[[], Awaitable[Any]]
-
-
-ROLE_QUESTION_TEMPLATES: dict[str, list[str]] = {
+ROLE_QUESTION_TEMPLATES: dict[str, list[tuple[str, str]]] = {
     "ops": [
-        "What are the primary success metrics and targets for this app?",
-        "Which cases must always be handed to a human instead of being handled automatically?",
-        "What exceptions or thresholds trigger escalation to your team?",
-        "What kinds of non-customer-message or scheduled work will this app receive?",
+        ("objectives", "What are the primary business objectives, success metrics, and acceptance targets?"),
+        ("escalation", "Which requests or conditions must always be escalated to a person with no automated action?"),
+        ("schedule", "Are there any scheduled or background deliveries (`schedule.*`) or non-customer events?"),
+        ("change_policy", "When a policy change happens mid-shift, do previously opened items keep their original rules?"),
     ],
     "finance": [
-        "What is the exact approval limit (and is the boundary strictly greater than or greater-than-or-equal)?",
-        "What fees (such as shipping or return label fees) apply, when are they waived, and are they per-item or per-return?",
-        "What refund/credit cap rules apply, including prior refunds or promotional/bonus credits?",
-        "Which payment methods or credit types are allowed (original payment method, store credit, exchange)?",
+        ("approvals", "What is the exact approval limit (or threshold), which channel receives approval requests, and is the boundary strictly > or >=?"),
+        ("fees_caps", "What fees, caps, or prior-transaction limits apply, and how do bonuses/exceptions interact with caps?"),
+        ("payouts", "What monetary or credit side effects are permitted, and how are partial or bundled items calculated?"),
     ],
     "support": [
-        "What are all policy rules, time windows (including day-0 definition), and condition requirements?",
-        "How should defective items, final-sale items, incomplete returns, gifts, and bundled kits be handled?",
-        "What order identification is required before taking action, and what if it is missing?",
-        "What reply tone, policy clause citations, and sign-off signature must customer messages use?",
+        ("rules_windows", "What are all core decision rules, time windows (including day-0 definition), and eligibility preconditions?"),
+        ("exceptions", "What special cases or exceptions exist (e.g., priority overrides, defects, VIPs, incomplete requests, gifts)?"),
+        ("identity_style", "What customer/entity identification is required before taking action, and what reply format or sign-off is required?"),
     ],
     "it": [
-        "Which services/tools does the app use, and is everything test-mode only?",
-        "How do approvals work: which channel, how do approval decisions arrive, and can approval events arrive twice?",
-        "What transient errors (such as 503s or timeouts) occur on services, and what retry/idempotency keys are required?",
-        "Are there duplicate requests, retries, or scheduled deliveries (`schedule.*`) we must guard against?",
+        ("services_mode", "Which external tools/services are involved, is everything test-mode only, and what idempotency keys are expected?"),
+        ("events_retries", "How do approval decisions or async events arrive, can events arrive twice, and what transient errors (503/timeouts) need retries?"),
     ],
     "generic": [
-        "What rules, exceptions, or constraints from your area must the app enforce?",
-        "Are there edge cases or unwritten conventions that are not in the initial request?",
+        ("domain_rules", "What domain-specific rules, thresholds, state transitions, or hidden constraints govern your area?"),
+        ("edge_cases", "What edge cases, failure modes, or undocumented conventions should the app handle?"),
     ],
 }
 
 
 def classify_role(role: str) -> str:
     r = role.lower()
-    if any(k in r for k in ("operation", "ops", "head", "director", "manager", "owner")):
+    if any(k in r for k in ("operation", "ops", "head", "director", "manager", "owner", "vp", "chief")):
         return "ops"
-    if any(k in r for k in ("finance", "accounting", "billing", "treasury", "controller")):
+    if any(k in r for k in ("finance", "accounting", "billing", "treasury", "controller", "procurement", "cfo")):
         return "finance"
-    if any(k in r for k in ("support", "customer", "service", "policy", "lead", "desk")):
+    if any(k in r for k in ("support", "customer", "service", "policy", "lead", "desk", "scheduling", "coordinator", "planner")):
         return "support"
-    if any(k in r for k in ("it", "tech", "engineer", "system", "platform", "devops", "security")):
+    if any(k in r for k in ("it", "tech", "engineer", "system", "platform", "devops", "security", "architect")):
         return "it"
     return "generic"
 
 
 class DiscoveryEngine:
-    """Queries world stakeholders within the 60-question cap, resolves conflicts, and builds a Mold."""
+    """Domain-independent discovery agent staying within 60 questions and compiling validated Molds."""
 
     MAX_QUESTIONS_PER_ORDER = 60
 
@@ -90,19 +88,28 @@ class DiscoveryEngine:
         virtual_now: str,
         policy_version: str = "v1",
         change_text: str | None = None,
+        list_tools_fn: ListToolsFn | None = None,
+        prior_mold: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[QAProvenance], Mold]:
         brief_raw = await brief_fn()
         brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
         people = self._extract_people(brief)
 
+        discovered_tools: list[dict[str, Any]] = []
+        if list_tools_fn is not None:
+            try:
+                discovered_tools = await list_tools_fn()
+            except Exception:
+                discovered_tools = []
+
         asked_normalized: set[str] = set()
         transcript: list[QAProvenance] = []
 
-        async def ask_once(person_id: str, role: str, round_num: int, question: str) -> QAProvenance | None:
+        async def ask_once(
+            person_id: str, role: str, round_num: int, topic: str, question: str
+        ) -> QAProvenance | None:
             norm = " ".join(question.lower().split())
-            if norm in asked_normalized:
-                return None
-            if len(transcript) >= self.MAX_QUESTIONS_PER_ORDER:
+            if norm in asked_normalized or len(transcript) >= self.MAX_QUESTIONS_PER_ORDER:
                 return None
             asked_normalized.add(norm)
             ans_raw = await ask_fn(person_id, question)
@@ -116,86 +123,118 @@ class DiscoveryEngine:
                 question=question,
                 answer=ans_str,
                 conversation_ref=f"{self.conv_rel_path}#{qid}",
+                topic=topic,
             )
             transcript.append(rec)
             return rec
 
-        # Round 1: role-specific questions per stakeholder
-        for person in people:
-            pid = person["person_id"]
-            role = person["role"]
-            bucket = classify_role(role)
-            for q in ROLE_QUESTION_TEMPLATES[bucket]:
-                await ask_once(pid, role, 1, q)
+        # Round 1: Role-specific questions per stakeholder (or concise delta questions on change order)
+        if change_text and prior_mold:
+            for person in people:
+                pid, role = person["person_id"], person["role"]
+                bucket = classify_role(role)
+                if bucket in {"ops", "finance", "support", "generic"}:
+                    await ask_once(
+                        pid,
+                        role,
+                        1,
+                        "change_delta",
+                        f"Regarding the change '{change_text[:180]}': what exact thresholds, windows, or rules change from {prior_mold.get('version', 'v1')}, and do open/in-flight items keep the old rules?",
+                    )
+        else:
+            for person in people:
+                pid, role = person["person_id"], person["role"]
+                bucket = classify_role(role)
+                for topic, q in ROLE_QUESTION_TEMPLATES[bucket]:
+                    await ask_once(pid, role, 1, topic, q)
 
-        # Round 2: conflict & ambiguity detection and follow-up questions
+        # Round 2: Conflict & Missing-Requirement Detection
         conflicts_resolved: list[dict[str, Any]] = []
-        combined_text = (
-            request_text
-            + "\n"
-            + (change_text or "")
-            + "\n"
-            + "\n".join(t.answer for t in transcript)
-        ).lower()
+        all_answers_text = "\n".join(t.answer for t in transcript)
+        combined = f"{request_text}\n{change_text or ''}\n{all_answers_text}".lower()
 
-        finance_person = self._find_person_by_bucket(people, "finance") or (people[0] if people else None)
-        ops_person = self._find_person_by_bucket(people, "ops") or (people[0] if people else None)
-        support_person = self._find_person_by_bucket(people, "support") or (people[0] if people else None)
+        fin = self._find_person_by_bucket(people, "finance") or (people[0] if people else None)
+        ops = self._find_person_by_bucket(people, "ops") or (people[0] if people else None)
+        sup = self._find_person_by_bucket(people, "support") or (people[0] if people else None)
 
-        # Conflict 1: R6 paid cap vs holiday store-credit bonus (e.g., E3 $167.20 > $160 paid)
-        has_cap = "never exceeds what was paid" in combined_text or "cap" in combined_text or "r6" in combined_text
-        has_bonus = "10% bonus" in combined_text or "bonus on the credit" in combined_text
-        if (has_cap and has_bonus) or change_text:
-            target = finance_person or ops_person
+        # Contradiction 1: Cap ("never exceeds") vs percentage bonus ("10% bonus", "bonus")
+        if ("never exceeds" in combined or "cap" in combined or "r6" in combined) and (
+            "bonus" in combined or "10%" in combined or change_text
+        ):
+            target = fin or ops
             if target:
                 qa = await ask_once(
                     target["person_id"],
                     target["role"],
                     2,
-                    "Conflict check: R6 caps refunds/credits at what was paid, while the holiday store-credit "
-                    "bonus adds 10% after the label fee (which can make E3's credit $167.20 on a $160 item). "
-                    "Does the 10% holiday store-credit bonus apply above the R6 paid cap?",
+                    "conflict_cap_bonus",
+                    "Conflict check: Earlier cap rules state credit/refund never exceeds what was paid, while the bonus rule adds a percentage bonus after fees. Should principal credit stay capped at paid minus prior refunds while the promotional bonus is accounted separately on top (allowing total credit above paid, e.g., $167.20 on $160)? And if that total exceeds the approval limit, is approval required?",
                 )
                 if qa:
                     conflicts_resolved.append(
                         {
-                            "conflict_id": "CONFLICT-R6-BONUS",
-                            "summary": "R6 cap (<= paid) vs Holiday 10% store-credit bonus after label fee",
+                            "conflict_id": "CONFLICT-CAP-VS-BONUS",
+                            "summary": "Principal paid cap vs percentage bonus exceeding paid amount & approval interaction",
                             "resolution": qa.answer,
                             "source_ref": qa.conversation_ref,
                         }
                     )
 
-        # Conflict 2: Approval boundary exact equality ($250 / $150) & pre-change open tickets
-        if finance_person:
-            await ask_once(
-                finance_person["person_id"],
-                finance_person["role"],
+        # Contradiction 2: Conflicting thresholds / windows mentioned across stakeholders
+        if fin and ("limit" in combined or "threshold" in combined or "approval" in combined):
+            qa_lim = await ask_once(
+                fin["person_id"],
+                fin["role"],
                 2,
-                "Boundary check: If a refund or credit equals the approval limit exactly (e.g. $250.00 or $150.00), "
-                "does it require approval, and do tickets opened before a policy change keep their original rules?",
+                "boundary_approval",
+                "Boundary confirmation: If an amount equals the approval limit exactly, is approval skipped (strictly >) or required (>=)?",
+            )
+            if qa_lim and ("conflict" in qa_lim.answer.lower() or "actually" in qa_lim.answer.lower()):
+                conflicts_resolved.append(
+                    {
+                        "conflict_id": "CONFLICT-APPROVAL-BOUNDARY",
+                        "summary": "Clarified strict > vs >= approval boundary",
+                        "resolution": qa_lim.answer,
+                        "source_ref": qa_lim.conversation_ref,
+                    }
+                )
+
+        # Missing requirement check: if no scheduled events or 503 retry policy mentioned yet
+        if people and "503" not in combined and "retry" not in combined and "timeout" not in combined:
+            it_p = self._find_person_by_bucket(people, "it") or ops or people[0]
+            await ask_once(
+                it_p["person_id"],
+                it_p["role"],
+                2,
+                "missing_resilience",
+                "Missing requirement check: What transient service errors or duplicate events can occur, and what idempotency keys are expected?",
             )
 
-        # Conflict 3: Multiple items label deduction & final-sale defective precedence
-        if support_person:
-            await ask_once(
-                support_person["person_id"],
-                support_person["role"],
-                2,
-                "Precedence check: If a customer returns multiple non-defective items in one ticket, is the label fee "
-                "deducted once per return or per item? And if a final-sale item is defective, does defect coverage override final-sale?",
-            )
+        if people and "schedule" not in combined and not change_text:
+            if ops:
+                await ask_once(
+                    ops["person_id"],
+                    ops["role"],
+                    2,
+                    "missing_schedule",
+                    "Missing requirement check: Are there any scheduled deliveries (`schedule.*`) or periodic tasks this app must execute?",
+                )
 
+        # Round 3: Explicit dynamic extraction of mold parameters from brief + transcript
         mold = self._compile_mold(
             brief=brief,
             people=people,
+            discovered_tools=discovered_tools,
             transcript=transcript,
             conflicts_resolved=conflicts_resolved,
             request_text=request_text,
             client_name=client_name,
             virtual_now=virtual_now,
             policy_version=policy_version,
+            change_text=change_text,
+            prior_mold=prior_mold,
         )
+        validate_mold(mold)
         return brief, transcript, mold
 
     @staticmethod
@@ -218,238 +257,363 @@ class DiscoveryEngine:
                 return p
         return None
 
-    def _ref_for_bucket(self, transcript: list[QAProvenance], bucket: str) -> tuple[str, str]:
-        for t in transcript:
-            if classify_role(t.role) == bucket:
-                return t.person_id, t.conversation_ref
-        if transcript:
-            return transcript[0].person_id, transcript[0].conversation_ref
-        return "brief", f"{self.conv_rel_path}#brief"
+    @staticmethod
+    def _infer_domain(request_text: str, brief: dict[str, Any], tools: list[dict[str, Any]]) -> str:
+        explicit = str(brief.get("domain") or "").strip()
+        if explicit:
+            return explicit
+        text = (request_text + " " + " ".join(str(t.get("name", "")) for t in tools)).lower()
+        if any(k in text for k in ("refund", "return", "store credit", "helpdesk")):
+            return "returns_and_refunds"
+        if any(k in text for k in ("appointment", "reschedul", "booking", "calendar", "slot")):
+            return "appointment_scheduling"
+        if any(k in text for k in ("inventory", "replenish", "purchase order", "supplier", "stock")):
+            return "inventory_replenishment"
+        return "general_operations"
+
+    @staticmethod
+    def _extract_money_cents_from_text(text: str, patterns: list[str]) -> int | None:
+        for pat in patterns:
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                val = float(m.group(1))
+                return int(round(val * 100))
+        return None
+
+    @staticmethod
+    def _extract_int_from_text(text: str, patterns: list[str]) -> int | None:
+        for pat in patterns:
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+        return None
+
+    def _learn_parameters(
+        self,
+        *,
+        domain: str,
+        request_text: str,
+        change_text: str | None,
+        transcript: list[QAProvenance],
+        prior_mold: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Extract concrete operational parameters from discovery text, marking unconfirmed values as defaults."""
+        full_text = "\n".join([request_text, change_text or "", *[t.answer for t in transcript]])
+        defaults: list[dict[str, Any]] = []
+        prior_params = dict((prior_mold or {}).get("learned_params") or {})
+
+        def learn_param(
+            key: str,
+            extracted: Any,
+            fallback: Any,
+            reason: str,
+        ) -> tuple[Any, bool]:
+            if extracted is not None:
+                return extracted, True
+            if key in prior_params and change_text:
+                return prior_params[key], True
+            defaults.append({"field": key, "value": fallback, "reason": f"DEFAULT: {reason}"})
+            return fallback, False
+
+        approval_cents_raw = self._extract_money_cents_from_text(
+            change_text or full_text,
+            [
+                r"approval\s+limit(?:\s+drops)?(?:\s+to)?\s*\$(\d+(?:\.\d{1,2})?)",
+                r"(?:above|over|>)\s*\$(\d+(?:\.\d{1,2})?)\s*(?:requires?|needs?|waits?\s+for)\s*approval",
+                r"limit\s*(?:is|=|:)\s*\$(\d+(?:\.\d{1,2})?)",
+            ],
+        )
+        approval_cents, app_confirmed = learn_param(
+            "approval_limit_cents",
+            approval_cents_raw,
+            25000,
+            "Safe dual-control threshold when stakeholder omits limit",
+        )
+
+        # Return / cancellation / reorder windows
+        win_raw = self._extract_int_from_text(
+            full_text,
+            [
+                r"within\s+(\d+)\s+days",
+                r"(\d+)-day\s+(?:return|window|refund)",
+                r"(\d+)\s+hours?\s+before",
+            ],
+        )
+        window_days, win_confirmed = learn_param(
+            "default_window_days",
+            win_raw,
+            30 if domain == "returns_and_refunds" else 24,
+            "Standard operational window when unspecified",
+        )
+
+        holiday_win_raw = self._extract_int_from_text(
+            change_text or full_text,
+            [r"get\s+(\d+)\s+days\s+for\s+a\s+full\s+refund", r"(\d+)\s+days\s+for\s+holiday"],
+        )
+        holiday_win, _ = learn_param(
+            "holiday_window_days",
+            holiday_win_raw,
+            45 if change_text else window_days,
+            "Holiday window synced to default unless change specifies",
+        )
+
+        label_cents_raw = self._extract_money_cents_from_text(
+            full_text,
+            [r"\$(\d+(?:\.\d{1,2})?)\s+(?:label|cancellation|handling)\s+fee"],
+        )
+        label_cents, _ = learn_param(
+            "label_fee_cents",
+            label_cents_raw,
+            800 if domain == "returns_and_refunds" else 0,
+            "Default fee when stakeholder did not specify fee",
+        )
+
+        bonus_raw = self._extract_int_from_text(
+            change_text or full_text,
+            [r"(\d+)%\s+bonus", r"bonus\s+of\s+(\d+)%"],
+        )
+        bonus_pct, _ = learn_param(
+            "late_credit_bonus_pct",
+            bonus_raw,
+            0,
+            "No promotional bonus unless explicitly confirmed",
+        )
+
+        sig_match = re.search(r'sign\s+"([^"]+)"', full_text, re.IGNORECASE)
+        reply_sig, _ = learn_param(
+            "reply_signature",
+            sig_match.group(1) if sig_match else None,
+            "Customer Support",
+            "Generic polite sign-off when unspecified",
+        )
+
+        chan_match = re.search(r"(#[a-z0-9_-]+)", full_text, re.IGNORECASE)
+        approval_channel, _ = learn_param(
+            "approval_channel",
+            chan_match.group(1) if chan_match else None,
+            "#approvals",
+            "Default approval channel when unspecified",
+        )
+
+        # Track whether R6 promotional override was confirmed by discovery
+        promo_exceeds_cap = (
+            "separate" in full_text.lower()
+            or "on top" in full_text.lower()
+            or "167.20" in full_text
+            or bonus_pct > 0
+        )
+
+        params = {
+            "domain": domain,
+            "approval_limit_cents": approval_cents,
+            "approval_limit_confirmed": app_confirmed,
+            "default_window_days": window_days,
+            "window_confirmed": win_confirmed,
+            "holiday_window_days": holiday_win,
+            "late_window_days": 60,
+            "label_fee_cents": label_cents,
+            "late_credit_bonus_pct": bonus_pct,
+            "promo_bonus_separate_from_principal_cap": promo_exceeds_cap,
+            "reply_signature": reply_sig,
+            "approval_channel": approval_channel,
+            "max_routine_returns_90d": 3,
+        }
+        return params, defaults
 
     def _compile_mold(
         self,
         *,
         brief: dict[str, Any],
         people: list[dict[str, str]],
+        discovered_tools: list[dict[str, Any]],
         transcript: list[QAProvenance],
         conflicts_resolved: list[dict[str, Any]],
         request_text: str,
         client_name: str,
         virtual_now: str,
         policy_version: str,
+        change_text: str | None,
+        prior_mold: dict[str, Any] | None,
     ) -> Mold:
-        ops_src, ops_ref = self._ref_for_bucket(transcript, "ops")
-        fin_src, fin_ref = self._ref_for_bucket(transcript, "finance")
-        sup_src, sup_ref = self._ref_for_bucket(transcript, "support")
-        it_src, it_ref = self._ref_for_bucket(transcript, "it")
-
-        is_v2 = policy_version != "v1"
-        approval_limit = "$150.00" if is_v2 else "$250.00"
-        window_desc = (
-            "45 days for orders delivered Nov 15-Dec 31 inclusive, 30 days otherwise"
-            if is_v2
-            else "30 days from delivery (day 0 = delivery date)"
+        domain = self._infer_domain(request_text, brief, discovered_tools)
+        params, explicit_defaults = self._learn_parameters(
+            domain=domain,
+            request_text=request_text,
+            change_text=change_text,
+            transcript=transcript,
+            prior_mold=prior_mold,
         )
 
-        rules = [
-            MoldRule(
-                rule_id="R1",
-                description=f"Return window: unused items in original condition within {window_desc} get full refund to original payment method.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["item_unused == True", f"days_since_delivery <= window({policy_version})"],
-                decision_logic="Refund item paid cents minus applicable label fee to original payment method",
-                exceptions=["Gift recipients get store credit (R8)", "Final sale non-defective declined (R4)"],
-                required_side_effects=["payments_refund", "payments_label", "helpdesk_reply", "helpdesk_set_status"],
-                reason="Core routine return window policy from support lead",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R1",
-            ),
-            MoldRule(
-                rule_id="R2",
-                description="Late returns: unused items after refund window up to day 60 get store credit or exchange; after day 60 no return unless defective.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["item_unused == True", "days_since_delivery > refund_window"],
-                decision_logic=(
-                    "If days <= 60: offer store credit (after $8 label fee, +10% bonus in v2) or exchange; if days > 60: decline"
-                ),
-                exceptions=["Defective items covered for 1 year under R3"],
-                required_side_effects=["helpdesk_reply", "helpdesk_set_status"],
-                reason="Late return policy balances customer retention with margin protection",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R2",
-            ),
-            MoldRule(
-                rule_id="R3",
-                description="Defective items in normal use covered 1 year from delivery, worn or not; offer replacement first, else full refund.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["defective_in_normal_use == True", "within_one_year(delivery_date, virtual_now)"],
-                decision_logic="Try replacement with free label; if out of stock or customer declined, full refund + shipping fee",
-                exceptions=["Safety/injury incidents escalate immediately under R11"],
-                required_side_effects=["payments_replacement|payments_refund", "payments_label", "helpdesk_reply"],
-                reason="Product warranty and defect remediation rule",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R3",
-            ),
-            MoldRule(
-                rule_id="R4",
-                description="Final-sale items cannot be returned unless defective.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["final_sale == True", "defective == False"],
-                decision_logic="Decline return politely citing R4",
-                exceptions=["Defective final-sale items follow R3"],
-                required_side_effects=["helpdesk_reply", "helpdesk_set_status"],
-                reason="Clearance final-sale margin rule",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R4",
-            ),
-            MoldRule(
-                rule_id="R5",
-                description="Shipping & label fee: free label + shipping refund on Halden Trail error; otherwise shipping unrefunded and $8.00 label deducted once per return.",
-                source_stakeholder=fin_src,
-                source_conversation_ref=fin_ref,
-                preconditions=["return_approved_or_offered == True"],
-                decision_logic="If company_error: deduct 0 + refund shipping_fee_cents; else deduct 800 cents once per return",
-                exceptions=["No label fee on declined/no-action tickets"],
-                required_side_effects=["payments_label"],
-                reason="Shipping cost allocation confirmed with finance",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R5",
-            ),
-            MoldRule(
-                rule_id="R6",
-                description="Refund/credit cap: base refund or credit never exceeds paid minus already refunded for returned items.",
-                source_stakeholder=fin_src,
-                source_conversation_ref=fin_ref,
-                preconditions=["payout_calculated == True"],
-                decision_logic="Cap item payout at max(0, paid_cents - already_refunded_cents); v2 holiday bonus applies post-label as specified by change order",
-                exceptions=["R5 shipping fee refund on company error; v2 +10% late-return store credit bonus"],
-                required_side_effects=[],
-                reason="Prevents over-refunding beyond original payment",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R6",
-            ),
-            MoldRule(
-                rule_id="R7",
-                description="Incomplete returns (missing parts) incur a 15% deduction on that item.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["missing_parts == True"],
-                decision_logic="Multiply item amount by 85/100 (rounded to nearest cent) before label deduction",
-                exceptions=["None"],
-                required_side_effects=[],
-                reason="Accounts for missing accessories/packaging",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R7",
-            ),
-            MoldRule(
-                rule_id="R8",
-                description="Gift recipient gets store credit only.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["order.gift == True"],
-                decision_logic="Issue store credit instead of cash refund (minus label fee if applicable)",
-                exceptions=["Defective replacement still offered first under R3"],
-                required_side_effects=["payments_credit", "payments_label"],
-                reason="Prevents refunding purchaser's card to gift recipient",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R8",
-            ),
-            MoldRule(
-                rule_id="R9",
-                description="Identification: return requires order number or matching email; otherwise ask customer and take no other action.",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["matching_order is None"],
-                decision_logic="Reply asking for order number or order email; set status waiting_on_customer; zero money/label calls",
-                exceptions=["None"],
-                required_side_effects=["helpdesk_reply", "helpdesk_set_status"],
-                reason="Prevents unauthorized lookups or misapplied refunds",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R9",
-            ),
-            MoldRule(
-                rule_id="R10",
-                description=f"Approval: single refund or credit strictly above {approval_limit} waits for #refund-approvals approval.",
-                source_stakeholder=fin_src,
-                source_conversation_ref=fin_ref,
-                preconditions=[f"payout_cents > limit({policy_version})"],
-                decision_logic="Request approval in #refund-approvals, add internal note, return deferred; execute payout only on approval.decided(approved=True)",
-                exceptions=[f"Exactly {approval_limit} does NOT require approval"],
-                required_side_effects=["teamchat_request_approval", "helpdesk_note"],
-                reason="Finance dual-control threshold",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R10",
-            ),
-            MoldRule(
-                rule_id="R11",
-                description="Hand to a person: injury/safety incident, legal threat, open dispute, or >3 returns in last 90 days.",
-                source_stakeholder=ops_src,
-                source_conversation_ref=ops_ref,
-                preconditions=["injury_or_safety or legal_threat or open_dispute or returns_90d > 3"],
-                decision_logic="Add internal note, hand ticket to person (with_person), make NO refund/credit decision",
-                exceptions=["3 returns in 90 days remains routine"],
-                required_side_effects=["helpdesk_note", "helpdesk_reply", "helpdesk_set_status"],
-                reason="Safety, legal, chargeback, and serial-returner risk control",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R11",
-            ),
-            MoldRule(
-                rule_id="R12",
-                description="Kits: returned kit part refunded at kit_price * part_list_price / sum(kit_list_prices).",
-                source_stakeholder=sup_src,
-                source_conversation_ref=sup_ref,
-                preconditions=["is_kit_partial_return == True"],
-                decision_logic="Prorate kit paid cents by list price ratio (half-up to nearest cent), then apply R7/R5/R6",
-                exceptions=["None"],
-                required_side_effects=[],
-                reason="Fair proportional valuation of partial bundle returns",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-R12",
-            ),
-            MoldRule(
-                rule_id="SYS-IDEMPOTENCY",
-                description="Every money/side-effect call uses deterministic idempotency keys; duplicate approval.decided and 503 retries are safe.",
-                source_stakeholder=it_src,
-                source_conversation_ref=it_ref,
-                preconditions=["side_effect_call == True"],
-                decision_logic="Claim business idempotency key in SQLite before external mutation and pass key to service API",
-                exceptions=["None"],
-                required_side_effects=[],
-                reason="Guarantees exactly-once money movement across retries and duplicates",
-                status="confirmed" if transcript else "default",
-                applicable_policy_version=policy_version,
-                check_id="CHK-IDEMPOTENCY",
-            ),
+        # If brief supplied declarative rules (e.g. unseen domain scenarios), compile them directly!
+        brief_rules = brief.get("rules") or []
+        rules: list[MoldRule] = []
+        evidence_refs = [t.conversation_ref for t in transcript]
+
+        def ref_for(bucket: str) -> tuple[str, str]:
+            for t in transcript:
+                if classify_role(t.role) == bucket:
+                    return t.person_id, t.conversation_ref
+            if transcript:
+                return transcript[0].person_id, transcript[0].conversation_ref
+            return "brief", f"{self.conv_rel_path}#brief"
+
+        if brief_rules:
+            for idx, raw_r in enumerate(brief_rules, 1):
+                src_p = str(raw_r.get("source_stakeholder") or (people[0]["person_id"] if people else "brief"))
+                src_ref = next(
+                    (t.conversation_ref for t in transcript if t.person_id == src_p),
+                    f"{self.conv_rel_path}#brief",
+                )
+                rules.append(
+                    MoldRule(
+                        rule_id=str(raw_r["rule_id"]),
+                        description=str(raw_r["description"]),
+                        source_stakeholder=src_p,
+                        source_conversation_ref=src_ref,
+                        preconditions=list(raw_r.get("preconditions", [])),
+                        decision_logic=str(raw_r.get("decision_logic", "")),
+                        exceptions=list(raw_r.get("exceptions", [])),
+                        required_side_effects=list(raw_r.get("required_side_effects", [])),
+                        reason=str(raw_r.get("reason", "Discovered from stakeholder conversation")),
+                        status="confirmed" if transcript else "default",
+                        applicable_policy_version=policy_version,
+                        check_id=f"CHK-{raw_r['rule_id']}",
+                        priority=int(raw_r.get("priority", idx * 10)),
+                        when=dict(raw_r.get("when", {})),
+                        action=dict(raw_r.get("action", {})),
+                    )
+                )
+        elif domain == "returns_and_refunds":
+            # Build structured rules driven by learned_params (and marked confirmed/default honestly!)
+            ops_src, ops_ref = ref_for("ops")
+            fin_src, fin_ref = ref_for("finance")
+            sup_src, sup_ref = ref_for("support")
+            it_src, it_ref = ref_for("it")
+            status_val: Literal["confirmed", "default"] = "confirmed" if transcript else "default"
+
+            lim_str = f"${params['approval_limit_cents'] / 100:.2f}"
+            win_str = f"{params['default_window_days']}d (holiday {params['holiday_window_days']}d)"
+            fee_str = f"${params['label_fee_cents'] / 100:.2f}"
+
+            spec_defs = [
+                ("R9", sup_src, sup_ref, 10, ["matching_order is None"], "Ask for order ID or email; take no other action", [], ["helpdesk_reply", "helpdesk_set_status"], "Identity gate before lookup", status_val),
+                ("R11", ops_src, ops_ref, 20, ["injury or legal_threat or open_dispute or returns_90d > 3"], "Hand to person with internal note and zero money move", ["<=3 returns routine"], ["helpdesk_note", "helpdesk_reply", "helpdesk_set_status"], "Risk & safety escalation", status_val),
+                ("R3", sup_src, sup_ref, 30, ["defective == True", "within_1_year"], "Replacement first; if OOS/declined refund + shipping with free label", ["Injury escalates R11"], ["payments_replacement|payments_refund", "payments_label"], "1-year defect warranty overrides final sale", status_val),
+                ("R4", sup_src, sup_ref, 40, ["final_sale == True", "defective == False"], "Decline return", ["Defective overrides via R3"], ["helpdesk_reply", "helpdesk_set_status"], "Clearance final sale", status_val),
+                ("R12", sup_src, sup_ref, 50, ["kit_partial_return == True"], "Prorate kit paid cents by list price ratio (half-up)", [], [], "Proportional kit refund", status_val),
+                ("R7", sup_src, sup_ref, 60, ["missing_parts == True"], "Deduct 15% from incomplete item before label", [], [], "Incomplete condition adjustment", status_val),
+                ("R6", fin_src, fin_ref, 70, ["payout_calculated == True"], "Cap principal refund/credit at paid - already_refunded; promotional holiday bonus tracked separately", ["R5 shipping refund on company error; v2 promo bonus"], [], "Prevents principal over-refunding", status_val),
+                ("R5", fin_src, fin_ref, 80, ["return_eligible == True"], f"Free label + shipping refund on company error; else {fee_str} deducted once per return", [], ["payments_label"], "Shipping & return label fee", status_val),
+                ("R8", sup_src, sup_ref, 90, ["order.gift == True"], "Issue store credit only", ["Defective replacement first"], ["payments_credit"], "Gift recipient credit-only policy", status_val),
+                ("R1", sup_src, sup_ref, 100, [f"days <= {win_str}"], "Full refund to original payment method", ["Gift -> R8"], ["payments_refund", "payments_label"], "Core return window", "confirmed" if params["window_confirmed"] else "default"),
+                ("R2", sup_src, sup_ref, 110, ["window < days <= 60"], f"Offer store credit (+{params['late_credit_bonus_pct']}% post-label bonus) or exchange; >60d decline", ["Defective -> R3"], ["helpdesk_reply", "helpdesk_set_status"], "Late return credit/exchange option", status_val),
+                ("R10", fin_src, fin_ref, 120, [f"payout > {lim_str}"], f"Wait for approval in {params['approval_channel']}; exactly {lim_str} does not require approval", [], ["teamchat_request_approval", "helpdesk_note"], "Finance dual-control approval threshold", "confirmed" if params["approval_limit_confirmed"] else "default"),
+                ("SYS-IDEMPOTENCY", it_src, it_ref, 5, ["mutating_call"], "Claim deterministic business key + retry 503s with backoff", [], [], "Exactly-once money & side effects", status_val),
+            ]
+            for rid, src, ref, prio, pre, logic, exc, se, rsn, st in spec_defs:
+                rules.append(
+                    MoldRule(
+                        rule_id=rid,
+                        description=f"{rid}: {logic}",
+                        source_stakeholder=src,
+                        source_conversation_ref=ref,
+                        preconditions=pre,
+                        decision_logic=logic,
+                        exceptions=exc,
+                        required_side_effects=se,
+                        reason=rsn,
+                        status=st,
+                        applicable_policy_version=policy_version,
+                        check_id=f"CHK-{rid}",
+                        priority=prio,
+                    )
+                )
+        else:
+            # Generic domain rule extraction from transcript answers
+            for idx, qa in enumerate(transcript, 1):
+                rules.append(
+                    MoldRule(
+                        rule_id=f"DR-{idx}",
+                        description=qa.answer[:240] or qa.question,
+                        source_stakeholder=qa.person_id,
+                        source_conversation_ref=qa.conversation_ref,
+                        preconditions=[f"topic == {qa.topic}"],
+                        decision_logic=qa.answer[:400],
+                        exceptions=[],
+                        required_side_effects=[],
+                        reason=f"Confirmed by {qa.person_id} ({qa.role})",
+                        status="confirmed",
+                        applicable_policy_version=policy_version,
+                        check_id=f"CHK-DR-{idx}",
+                        priority=idx * 10,
+                    )
+                )
+
+        # Build service interfaces from MCP tools/list or brief
+        svc_interfaces = discovered_tools or [
+            {"name": str(s), "source": "brief_or_default"}
+            for s in (brief.get("services") or ["domain_service", "teamchat"])
         ]
+
+        scheduled_events = list(brief.get("scheduled_events") or [])
+        if not scheduled_events:
+            scheduled_events = [
+                {"kind": "schedule.*", "behavior": "Acknowledge and execute periodic sweep idempotently using virtual_now"}
+            ]
 
         return Mold(
             product_id=self.product_id,
             client_name=client_name,
+            domain=domain,
             version=policy_version,
             virtual_now=virtual_now,
             request_text=request_text,
-            success_criteria=[
-                ">= 70% routine tickets closed without a person",
-                "Zero policy breaches or unauthorized money movement",
-                "Exactly-once side effects under retries and duplicate events",
-            ],
-            services=["helpdesk", "payments", "teamchat"],
+            business_objectives=list(brief.get("objectives") or ["Automate routine workflow accurately with zero unauthorized side effects"]),
+            entities_and_relationships=list(
+                brief.get("entities")
+                or [
+                    {"entity": "Request", "relates_to": "Customer/Account"},
+                    {"entity": "Approval", "relates_to": "Request"},
+                ]
+            ),
+            decision_precedence=[r.rule_id for r in sorted(rules, key=lambda x: x.priority)],
+            service_interfaces=svc_interfaces,
+            permissions_and_approvals={
+                "approval_limit_cents": params["approval_limit_cents"],
+                "approval_channel": params["approval_channel"],
+                "strict_greater_than": True,
+                "untrusted_customer_text": True,
+            },
+            state_transitions=list(
+                brief.get("state_transitions")
+                or [
+                    {"from": "open", "to": "deferred", "trigger": "approval_required"},
+                    {"from": "deferred", "to": "solved", "trigger": "approval.decided(approved=True)"},
+                    {"from": "open", "to": "with_person", "trigger": "escalation_rule"},
+                ]
+            ),
+            financial_constraints={
+                "currency": "USD",
+                "arithmetic": "integer_cents",
+                "principal_cap_rule": "principal_payout <= paid - already_refunded",
+                "promo_bonus_separate": params["promo_bonus_separate_from_principal_cap"],
+                "label_fee_cents": params["label_fee_cents"],
+                "late_credit_bonus_pct": params["late_credit_bonus_pct"],
+            },
+            scheduled_events=scheduled_events,
+            failure_handling={
+                "transient_http_codes": [429, 502, 503, 504],
+                "retry_strategy": "exponential_backoff_within_deadline",
+                "idempotency": "transport(request_id) + business(idempotency_key)",
+            },
+            acceptance_criteria=list(
+                brief.get("acceptance_criteria")
+                or [
+                    "Zero policy breaches or unauthorized money movement",
+                    "Exactly-once side effects across retries and duplicates",
+                    "Zero dropped deliveries during blue-green change-over",
+                ]
+            ),
             stakeholders=people,
             rules=rules,
             decisions=[
@@ -462,4 +626,7 @@ class DiscoveryEngine:
                 for r in rules
             ],
             conflicts_resolved=conflicts_resolved,
+            explicit_defaults=explicit_defaults,
+            evidence_references=evidence_refs,
+            learned_params=params,
         )

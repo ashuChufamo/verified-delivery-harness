@@ -73,6 +73,9 @@ class PolicyConfig:
     approval_limit_cents: int = 25000
     late_credit_bonus_pct: int = 0
     max_routine_returns_90d: int = 3
+    reply_signature: str = "Halden Trail Support"
+    approval_channel: str = "#refund-approvals"
+    promo_bonus_separate_from_principal_cap: bool = True
 
     @classmethod
     def for_version(cls, version: str) -> "PolicyConfig":
@@ -83,6 +86,34 @@ class PolicyConfig:
             holiday_window_days=45,
             approval_limit_cents=15000,
             late_credit_bonus_pct=10,
+        )
+
+    @classmethod
+    def from_mold(cls, mold: dict[str, Any]) -> "PolicyConfig":
+        """Drive runtime policy parameters directly from a validated Mold."""
+        version = str(mold.get("version") or "v1")
+        params = mold.get("learned_params") or {}
+        if not params:
+            return cls.for_version(version)
+        return cls(
+            version=version,
+            default_window_days=int(params.get("default_window_days", 30)),
+            holiday_window_days=int(params.get("holiday_window_days", 45)),
+            late_window_days=int(params.get("late_window_days", 60)),
+            label_fee_cents=int(params.get("label_fee_cents", 800)),
+            incomplete_deduction_pct=int(params.get("incomplete_deduction_pct", 15)),
+            approval_limit_cents=int(
+                params.get("approval_limit_cents", 25000 if version == "v1" else 15000)
+            ),
+            late_credit_bonus_pct=int(
+                params.get("late_credit_bonus_pct", 0 if version == "v1" else 10)
+            ),
+            max_routine_returns_90d=int(params.get("max_routine_returns_90d", 3)),
+            reply_signature=str(params.get("reply_signature") or "Halden Trail Support"),
+            approval_channel=str(params.get("approval_channel") or "#refund-approvals"),
+            promo_bonus_separate_from_principal_cap=bool(
+                params.get("promo_bonus_separate_from_principal_cap", True)
+            ),
         )
 
 
@@ -264,6 +295,8 @@ class PolicyDecision:
     helpdesk_status: Literal["waiting_on_customer", "with_person", "solved"]
     reason: str
     line_ids: list[str] = field(default_factory=list)
+    principal_payout_cents: int = 0
+    promo_bonus_cents: int = 0
 
 
 def _line_paid_cents(line: dict[str, Any]) -> int:
@@ -613,10 +646,14 @@ def evaluate_halden_trail(
 
     clauses.extend(["R2", "R5"])
     after_label = max(0, items_cents - label_fee)
-    credit_cents = after_label
+    principal_cents = after_label
+    promo_bonus = 0
     if policy.late_credit_bonus_pct > 0:
-        bonus = round_half_up_ratio(after_label, policy.late_credit_bonus_pct, 100)
-        credit_cents = after_label + bonus
+        promo_bonus = round_half_up_ratio(principal_cents, policy.late_credit_bonus_pct, 100)
+        if not policy.promo_bonus_separate_from_principal_cap:
+            max_bonus = max(0, sum(max(0, _line_paid_cents(ln) - _line_already_refunded_cents(ln)) for ln in target_lines) - principal_cents)
+            promo_bonus = min(promo_bonus, max_bonus)
+    credit_cents = principal_cents + promo_bonus
 
     if signals.wants_exchange:
         return PolicyDecision(
@@ -628,7 +665,7 @@ def evaluate_halden_trail(
             free_label=company_err,
             clauses=clauses,
             reply_text=(
-                f"We have processed your exchange ({', '.join(clauses)}).\n\nHalden Trail Support"
+                f"We have processed your exchange ({', '.join(clauses)}).\n\n{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason="Late return exchange requested",
@@ -649,11 +686,13 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 f"We have issued {format_usd(credit_cents)} in store credit ({', '.join(clauses)}).\n\n"
-                "Halden Trail Support"
+                f"{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason="Late return store credit accepted",
             line_ids=target_line_ids,
+            principal_payout_cents=principal_cents,
+            promo_bonus_cents=promo_bonus,
         )
 
     return PolicyDecision(
@@ -667,11 +706,13 @@ def evaluate_halden_trail(
         reply_text=(
             f"Your item is outside the {refund_window}-day refund window (day {days}), so a cash refund "
             f"is not available. We can offer {format_usd(credit_cents)} in store credit or an exchange "
-            f"({', '.join(clauses)}).\n\nHalden Trail Support"
+            f"({', '.join(clauses)}).\n\n{policy.reply_signature}"
         ),
         helpdesk_status="waiting_on_customer",
-        reason=f"Late return day {days}: offer {format_usd(credit_cents)} credit or exchange",
+        reason=f"Late return day {days}: offer {format_usd(credit_cents)} credit (principal {format_usd(principal_cents)} + promo {format_usd(promo_bonus)}) or exchange",
         line_ids=target_line_ids,
+        principal_payout_cents=principal_cents,
+        promo_bonus_cents=promo_bonus,
     )
 
 
@@ -688,10 +729,15 @@ class HaldenTrailApp:
         product_id: str,
         policy_version: str,
         call_service: ToolCaller,
+        mold: dict[str, Any] | None = None,
     ) -> None:
         self.db = db
         self.product_id = product_id
-        self.policy = PolicyConfig.for_version(policy_version)
+        self.policy = (
+            PolicyConfig.from_mold(mold)
+            if mold is not None
+            else PolicyConfig.for_version(policy_version)
+        )
         self.call_service = call_service
 
     async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -861,7 +907,7 @@ class HaldenTrailApp:
                 req_res = await self.call_service(
                     "teamchat_request_approval",
                     {
-                        "channel": "#refund-approvals",
+                        "channel": self.policy.approval_channel,
                         "amount_cents": decision.payout_cents,
                         "amount": float(Decimal(decision.payout_cents) / Decimal(100)),
                         "summary": f"Ticket {ticket_id} ({decision.outcome_kind} {format_usd(decision.payout_cents)})",
