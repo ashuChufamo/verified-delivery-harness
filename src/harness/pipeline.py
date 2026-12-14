@@ -14,6 +14,7 @@ from harness.db import HarnessDB, utc_now_iso
 from harness.discovery import DiscoveryEngine
 from harness.examiner import IndependentExaminer
 from harness.examiner_isolation import ExaminerVault
+from harness.gateway import ModelGatewayClient
 from harness.git_ops import HarnessGitManager
 from harness.ledger import LedgerRecorder
 from harness.mold import Mold
@@ -58,6 +59,7 @@ class OrderPipeline:
         self.ledger = ledger
         self.budget_guard = budget_guard
         self.router = router
+        self.gateway = ModelGatewayClient(config, budget_guard, ledger, router)
         self.examiner_vault = examiner_vault
         self.examiner = IndependentExaminer(examiner_vault)
         self.builder = AutonomousBuilder()
@@ -339,7 +341,29 @@ class OrderPipeline:
 
             if world_client is not None:
                 if kind == "change":
-                    await world_client.report_change_live(order_id, version, commit_rec.commit_sha)
+                    try:
+                        await world_client.report_change_live(order_id, version, commit_rec.commit_sha)
+                    except Exception as notify_exc:
+                        # v2 is already live and serving; record notification failure without rolling back or double-charging
+                        self.ledger.record_stage(
+                            run_id=run_id,
+                            order_id=order_id,
+                            product_id=product_id,
+                            stage="report_change_live_warning",
+                            harness="deterministic-runtime",
+                            model="python-rule-engine",
+                            outcome="retry_needed",
+                            commit_sha=commit_rec.commit_sha,
+                            metadata={"error": str(notify_exc)},
+                        )
+                        self.db.update_order_status(
+                            order_id,
+                            state="live",
+                            stage="live_notify_retry_pending",
+                            note=f"Version {version} live; report_change_live failed: {notify_exc}",
+                            release=release_obj,
+                        )
+                        return
                 else:
                     await world_client.mark_build_complete(order_id, release_obj)
 
@@ -428,6 +452,34 @@ class OrderPipeline:
             )
             return brief, len(transcript), mold
 
+        async def _gateway_synthesize(ctx: dict[str, Any]) -> list[dict[str, Any]] | None:
+            openai_url, _, api_key = self.gateway.resolve_endpoints(order.get("model_gateway"))
+            if not openai_url or not api_key:
+                return None
+            route = self.router.route_stage(stage="analyse_mold", is_sensitive=True, order_kind=order["kind"])
+            prompt = (
+                "Extract business rules as a JSON array of objects with keys: "
+                "rule_id, description, priority, preconditions, decision_logic, exceptions, "
+                "required_side_effects, reason, when (predicate dict), action (dict with outcome, "
+                "delivery_status, deduct_cents, check_approval_threshold, service_calls). "
+                f"Context:\n{json.dumps(ctx)}"
+            )
+            resp = await self.gateway.complete(
+                run_id=order["run_id"],
+                order_id=order["order_id"],
+                product_id=order["product_id"],
+                stage="analyse_mold",
+                model=route.model,
+                messages=[{"role": "user", "content": prompt}],
+                order_gateway=order.get("model_gateway"),
+                order_kind=order["kind"],
+            )
+            txt = resp.text.strip()
+            if txt.startswith("```"):
+                txt = txt.strip("`").lstrip("json").strip()
+            parsed = json.loads(txt)
+            return parsed if isinstance(parsed, list) else None
+
         try:
             brief, transcript, mold = await engine.discover(
                 brief_fn=world_client.world_brief,
@@ -439,6 +491,7 @@ class OrderPipeline:
                 policy_version=version,
                 change_text=order["request_text"] if order["kind"] == "change" else None,
                 prior_mold=prior_mold,
+                gateway_synthesize_fn=_gateway_synthesize,
             )
             return brief, len(transcript), mold
         except Exception as exc:

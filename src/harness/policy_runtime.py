@@ -217,9 +217,17 @@ class MoldDrivenApp:
         rule_id = matched_rule["rule_id"]
 
         # Compute deterministic integer-cent amount if specified
-        amount_cents = int(action.get("amount_cents") or facts.get("amount_cents") or 0)
+        amount_cents = int(
+            action.get("amount_cents")
+            or facts.get("amount_cents")
+            or facts.get("claim_amount_cents")
+            or 0
+        )
         if "unit_cost_cents" in facts and "reorder_qty" in facts and not amount_cents:
             amount_cents = int(facts["unit_cost_cents"]) * int(facts["reorder_qty"])
+        deduct = int(action.get("deduct_cents") or 0)
+        if deduct > 0 and amount_cents > 0:
+            amount_cents = max(0, amount_cents - deduct)
 
         approval_cfg = self.mold.get("permissions_and_approvals") or {}
         approval_limit = int(approval_cfg.get("approval_limit_cents", 25000))

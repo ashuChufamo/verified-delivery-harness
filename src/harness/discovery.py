@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from harness.mold import Mold, MoldRule, validate_mold
+from harness.prose_compiler import compile_rules_from_prose
 
 AskFn = Callable[[str, str], Awaitable[Any]]
 BriefFn = Callable[[], Awaitable[Any]]
 ListToolsFn = Callable[[], Awaitable[list[dict[str, Any]]]]
+GatewaySynthesizeFn = Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]] | None]]
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,7 @@ class DiscoveryEngine:
         change_text: str | None = None,
         list_tools_fn: ListToolsFn | None = None,
         prior_mold: dict[str, Any] | None = None,
+        gateway_synthesize_fn: GatewaySynthesizeFn | None = None,
     ) -> tuple[dict[str, Any], list[QAProvenance], Mold]:
         brief_raw = await brief_fn()
         brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
@@ -220,7 +223,26 @@ class DiscoveryEngine:
                     "Missing requirement check: Are there any scheduled deliveries (`schedule.*`) or periodic tasks this app must execute?",
                 )
 
-        # Round 3: Explicit dynamic extraction of mold parameters from brief + transcript
+        # Round 3: Optional live LLM synthesis of rules when gateway is available
+        llm_rules: list[dict[str, Any]] | None = None
+        if gateway_synthesize_fn is not None and not brief.get("rules"):
+            try:
+                llm_rules = await gateway_synthesize_fn(
+                    {
+                        "request_text": request_text,
+                        "change_text": change_text,
+                        "brief": brief,
+                        "tools": discovered_tools,
+                        "qa": [
+                            {"question_id": t.question_id, "person_id": t.person_id, "role": t.role, "question": t.question, "answer": t.answer}
+                            for t in transcript
+                        ],
+                    }
+                )
+            except Exception:
+                llm_rules = None
+
+        # Round 4: Explicit dynamic extraction of mold parameters from brief + transcript
         mold = self._compile_mold(
             brief=brief,
             people=people,
@@ -233,6 +255,7 @@ class DiscoveryEngine:
             policy_version=policy_version,
             change_text=change_text,
             prior_mold=prior_mold,
+            llm_rules=llm_rules,
         )
         validate_mold(mold)
         return brief, transcript, mold
@@ -434,6 +457,7 @@ class DiscoveryEngine:
         policy_version: str,
         change_text: str | None,
         prior_mold: dict[str, Any] | None,
+        llm_rules: list[dict[str, Any]] | None = None,
     ) -> Mold:
         domain = self._infer_domain(request_text, brief, discovered_tools)
         params, explicit_defaults = self._learn_parameters(
@@ -444,8 +468,8 @@ class DiscoveryEngine:
             prior_mold=prior_mold,
         )
 
-        # If brief supplied declarative rules (e.g. unseen domain scenarios), compile them directly!
-        brief_rules = brief.get("rules") or []
+        # If brief or live LLM supplied structured rules, compile them; otherwise parse prose dynamically!
+        brief_rules = llm_rules or brief.get("rules") or []
         rules: list[MoldRule] = []
         evidence_refs = [t.conversation_ref for t in transcript]
 
@@ -529,25 +553,29 @@ class DiscoveryEngine:
                     )
                 )
         else:
-            # Generic domain rule extraction from transcript answers
-            for idx, qa in enumerate(transcript, 1):
-                rules.append(
-                    MoldRule(
-                        rule_id=f"DR-{idx}",
-                        description=qa.answer[:240] or qa.question,
-                        source_stakeholder=qa.person_id,
-                        source_conversation_ref=qa.conversation_ref,
-                        preconditions=[f"topic == {qa.topic}"],
-                        decision_logic=qa.answer[:400],
-                        exceptions=[],
-                        required_side_effects=[],
-                        reason=f"Confirmed by {qa.person_id} ({qa.role})",
-                        status="confirmed",
-                        applicable_policy_version=policy_version,
-                        check_id=f"CHK-DR-{idx}",
-                        priority=idx * 10,
-                    )
-                )
+            # Domain-independent unstructured prose + tools/list rule synthesis!
+            qa_dicts = [
+                {
+                    "question_id": t.question_id,
+                    "person_id": t.person_id,
+                    "role": t.role,
+                    "question": t.question,
+                    "answer": t.answer,
+                    "conversation_ref": t.conversation_ref,
+                }
+                for t in transcript
+            ]
+            prose_rules, prose_params, prose_defaults = compile_rules_from_prose(
+                request_text=request_text,
+                change_text=change_text,
+                qa_entries=qa_dicts,
+                tools=discovered_tools,
+                policy_version=policy_version,
+                conv_rel_path=self.conv_rel_path,
+            )
+            rules.extend(prose_rules)
+            params.update({k: v for k, v in prose_params.items() if v is not None})
+            explicit_defaults.extend(prose_defaults)
 
         # Build service interfaces from MCP tools/list or brief
         svc_interfaces = discovered_tools or [
@@ -556,7 +584,15 @@ class DiscoveryEngine:
         ]
 
         scheduled_events = list(brief.get("scheduled_events") or [])
-        if not scheduled_events:
+        if not scheduled_events and params.get("scheduled_tool"):
+            scheduled_events = [
+                {
+                    "kind": params.get("scheduled_kind") or "schedule.*",
+                    "tool": params["scheduled_tool"],
+                    "behavior": "Execute discovered periodic task idempotently using virtual_now",
+                }
+            ]
+        elif not scheduled_events:
             scheduled_events = [
                 {"kind": "schedule.*", "behavior": "Acknowledge and execute periodic sweep idempotently using virtual_now"}
             ]

@@ -356,15 +356,16 @@ class IndependentExaminer:
                     raise IsolationViolationError(f"Holdout artifact {line} found in builder git history")
 
     @staticmethod
-    def _isolated_env(src_root: Path) -> dict[str, str]:
+    def _isolated_env(repo_dir: Path) -> dict[str, str]:
         env = {k: os.environ[k] for k in SAFE_SUBPROCESS_ENV_KEYS if k in os.environ}
-        env["PYTHONPATH"] = str(src_root)
+        # Strictly exclude harness/src from PYTHONPATH so generated product must run standalone!
+        env["PYTHONPATH"] = str(repo_dir)
         return env
 
     def _run_cases_batch_in_subprocess(
         self, repo_dir: Path, src_root: Path, cases: list[ExecutableTestCase]
     ) -> list[tuple[ExecutableTestCase, bool, str]]:
-        """Execute all cases against generated repo_dir/app.py inside one isolated subprocess."""
+        """Execute all cases against standalone repo_dir/app.py inside one isolated subprocess."""
         runner = (
             "import importlib.util, json, sys; "
             "spec = importlib.util.spec_from_file_location('gen_app', sys.argv[1]); "
@@ -378,7 +379,7 @@ class IndependentExaminer:
             [sys.executable, "-c", runner, str(repo_dir / "app.py")],
             input=json.dumps([c.input_payload for c in cases]),
             cwd=str(repo_dir),
-            env=self._isolated_env(src_root),
+            env=self._isolated_env(repo_dir),
             capture_output=True,
             text=True,
             timeout=20,
@@ -525,6 +526,33 @@ class IndependentExaminer:
         self.vault.write_verdict_record(verdict)
         return verdict, mutations
 
+    @staticmethod
+    def _facts_satisfying_when(when: dict[str, Any]) -> dict[str, Any]:
+        """Synthesize minimal factual inputs satisfying a Mold rule's declarative predicates."""
+        facts: dict[str, Any] = {}
+        for key, expected in when.items():
+            if key == "all":
+                for sub in expected:
+                    facts.update(IndependentExaminer._facts_satisfying_when(sub))
+            elif key == "any":
+                if expected:
+                    facts.update(IndependentExaminer._facts_satisfying_when(expected[0]))
+            elif "__" in key:
+                fname, op = key.rsplit("__", 1)
+                if op in {"eq", "lte", "gte"}:
+                    facts[fname] = expected
+                elif op == "lt":
+                    facts[fname] = expected - 1 if isinstance(expected, (int, float)) else expected
+                elif op == "gt":
+                    facts[fname] = expected + 1 if isinstance(expected, (int, float)) else expected
+                elif op == "ne":
+                    facts[fname] = (not expected) if isinstance(expected, bool) else f"not_{expected}"
+                elif op == "in" and expected:
+                    facts[fname] = expected[0]
+            else:
+                facts[key] = expected
+        return facts
+
     def _examine_unseen_mold(
         self,
         *,
@@ -535,19 +563,47 @@ class IndependentExaminer:
         mold: Mold | None,
         money_repeats: int,
     ) -> tuple[ExaminerVerdict, list[MutationOutcome]]:
-        """Independently verify generated app.py loads its Mold cleanly, enforces approvals, and resists bad inputs."""
+        """Independently derive behavioral + approval-boundary checks from Mold and execute standalone app.py."""
+        cases: list[ExecutableTestCase] = []
+        if mold is not None:
+            limit_cents = int((mold.permissions_and_approvals or {}).get("approval_limit_cents", 25000))
+            for r in mold.rules:
+                if r.action.get("check_approval_threshold") and r.when:
+                    base_facts = self._facts_satisfying_when(r.when)
+                    deduct = int(r.action.get("deduct_cents") or 0)
+                    cases.append(
+                        ExecutableTestCase(
+                            check_id=f"{r.check_id}-EQ",
+                            rule_id=r.rule_id,
+                            description=f"{r.rule_id} exact limit ({limit_cents}) does not require approval",
+                            is_money_moving=True,
+                            input_payload={**base_facts, "amount_cents": limit_cents + deduct},
+                            expected={"requires_approval": False},
+                        )
+                    )
+                    cases.append(
+                        ExecutableTestCase(
+                            check_id=f"{r.check_id}-OVER",
+                            rule_id=r.rule_id,
+                            description=f"{r.rule_id} over limit ({limit_cents + 1}) requires approval",
+                            is_money_moving=True,
+                            input_payload={**base_facts, "amount_cents": limit_cents + deduct + 1},
+                            expected={"requires_approval": True, "delivery_status": "deferred"},
+                        )
+                    )
+
         runner = (
             "import importlib.util, json, sys; "
             "spec = importlib.util.spec_from_file_location('gen_app', sys.argv[1]); "
             "mod = importlib.util.module_from_spec(spec); "
             "spec.loader.exec_module(mod); "
             "m = mod.load_mold(); "
-            "print(json.dumps({'product_id': m['product_id'], 'version': m['version'], 'rules': len(m['rules']), 'has_runtime': callable(getattr(mod, 'create_runtime', None))}))"
+            "print(json.dumps({'product_id': m['product_id'], 'version': m['version'], 'rules': len(m['rules']), 'has_runtime': callable(getattr(mod, 'create_standalone_runtime', None))}))"
         )
         proc = subprocess.run(
             [sys.executable, "-c", runner, str(repo_dir / "app.py")],
             cwd=str(repo_dir),
-            env=self._isolated_env(src_root),
+            env=self._isolated_env(repo_dir),
             capture_output=True,
             text=True,
             timeout=15,
@@ -558,17 +614,26 @@ class IndependentExaminer:
         if mold:
             for r in mold.rules:
                 rule_coverage.setdefault(r.rule_id, []).append(r.check_id)
-        total_checks = max(1, len(rule_coverage)) * money_repeats
+
+        total_checks = 1 + len(cases) * money_repeats
+        passed_checks = 0
         if proc.returncode != 0:
-            failures.append(f"Executable load failed: {proc.stderr.strip()}")
-            passed_checks = 0
+            failures.append(f"Standalone load failed: {proc.stderr.strip()}")
         else:
             info = json.loads(proc.stdout.strip())
             if not info.get("has_runtime") or info.get("rules", 0) < 1:
-                failures.append(f"Generated app missing runtime or rules: {info}")
-                passed_checks = 0
+                failures.append(f"Generated app missing standalone runtime or rules: {info}")
             else:
-                passed_checks = total_checks
+                passed_checks += 1
+
+        if cases:
+            for _ in range(money_repeats):
+                for case, ok, detail in self._run_cases_batch_in_subprocess(repo_dir, src_root, cases):
+                    rule_coverage.setdefault(case.rule_id, []).append(case.check_id)
+                    if ok:
+                        passed_checks += 1
+                    else:
+                        failures.append(f"{case.check_id}: {detail}")
 
         verdict = ExaminerVerdict(
             product_id=product_id,

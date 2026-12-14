@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,10 @@ class ExaminerVault:
     def __init__(self, vault_root: Path) -> None:
         self.vault_root = vault_root.resolve()
         self.vault_root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.vault_root, 0o700)
+        except OSError:
+            pass
 
     def assert_builder_isolated(self, builder_workdir: Path) -> None:
         builder_resolved = builder_workdir.resolve()
@@ -58,8 +63,16 @@ class ExaminerVault:
         self, product_id: str, version: str, checks_payload: dict[str, Any]
     ) -> Path:
         d = self.product_checks_dir(product_id)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
         target = d / f"holdout_{version}.json"
         target.write_text(json.dumps(checks_payload, indent=2), encoding="utf-8")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
         return target
 
     def write_verdict_record(self, verdict: ExaminerVerdict) -> Path:
