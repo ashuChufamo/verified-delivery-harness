@@ -52,6 +52,10 @@ def _eval_predicates(when: dict[str, Any], facts: dict[str, Any]) -> bool:
         if "__" in key:
             field_name, op = key.rsplit("__", 1)
             actual = facts.get(field_name)
+            if op == "ne":
+                if not (actual != expected):
+                    return False
+                continue
             if actual is None:
                 return False
             if op == "lt" and not (actual < expected):

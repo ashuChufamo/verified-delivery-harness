@@ -1,26 +1,24 @@
-# Design Overview (Phase 0 & Phase 1 Vertical Slice)
+# Design Overview (Verified Delivery Harness)
 
 ## 1. Front Door & Authentication (`src/harness/server.py`, `src/harness/auth.py`)
-- Exposes Factory contract v1 tools (`describe`, `submit_order`, `order_status`, `deliver`) using the Official MCP Python SDK (`MCPServer.streamable_http_app(stateless_http=True, json_response=True)`) mounted on both `/mcp` and `/`.
-- `SimHoursAuthMiddleware` reads raw request bytes once, verifies `Authorization: Bearer <secret>` with `hmac.compare_digest`, validates `X-SimHours-Signature` (`t=<unix>,v1=<hex HMAC-SHA256("<t>.<raw_body>")>`) within `SIMHOURS_SIGNATURE_MAX_AGE_SECONDS` (default 300s), and replays the body downstream.
+- Exposes Factory contract v1 tools (`describe`, `submit_order`, `order_status`, `deliver`) via Official MCP SDK (`MCPServer.streamable_http_app(stateless_http=True, json_response=True)`) mounted on `/mcp` and `/`.
+- `SimHoursAuthMiddleware` verifies `Authorization: Bearer <secret>` (`hmac.compare_digest`) and `X-SimHours-Signature` (`t=<unix>,v1=<HMAC-SHA256("<t>.<raw_body>")>`) within 300s, bypassing only `/healthz` and `/readyz`.
 
-## 2. Discovery & Mold (`src/harness/world_client.py`, `src/harness/discovery.py`, `src/harness/mold.py`)
-- `WorldClient` invokes `world_brief`, `world_ask`, `world_clock`, `practice_reset`, `mark_build_complete`, and `report_change_live` with retry/backoff on transient HTTP 429/502/503/504 errors.
-- `DiscoveryEngine` classifies stakeholders by role, asks non-redundant role-specific questions (`<= 60` max), detects conflicts (including `R6` cap vs holiday store-credit bonus), and logs every Q&A to `conversations/<product_id>_<run_id>.jsonl`.
-- `Mold` / `MoldRule` emits both `mold.json` and `MOLD.md` with source stakeholder, conversation provenance, preconditions, decision logic, exceptions, side effects, reason, `confirmed`/`default` status, policy version, and `check_id`.
+## 2. Generalized Discovery, Prose/LLM Synthesis & Mold (`src/harness/discovery.py`, `src/harness/prose_compiler.py`, `src/harness/mold.py`)
+- `WorldClient` (`src/harness/world_client.py`) separates `factory_token` (discovery, `practice_reset`, `mark_build_complete`, `report_change_live`) from `app_token` (live shift services), discovers tools via `tools/list`, logs `world_ask` to `conversations/`, and retries transient `429/502/503/504`/timeouts.
+- `DiscoveryEngine` classifies stakeholders by role, conducts multi-round questioning (`<= 60` max), detects conflicts (including `CONFLICT-CAP-VS-BONUS` and threshold boundaries), and compiles a 14-section `Mold` validated by `validate_mold()`.
+- When `SIMHOURS_MODEL_OPENAI_BASE_URL` + `SIMHOURS_MODEL_API_KEY` (or `order.model_gateway`) are configured, `analyse_mold` synthesizes structured `MoldRule`s via `ModelGatewayClient`; otherwise `compile_rules_from_prose()` extracts thresholds, windows, deductibles, escalations, and tool bindings deterministically from stakeholder prose.
 
-## 3. Stage Loop, Routing & Ledger (`src/harness/router.py`, `src/harness/ledger.py`, `src/harness/budget.py`)
-- `StageRouter` assigns deterministic execution (`deploy`, `gate_z3`) to tier 0 (`python-rule-engine`) and enforces sensitive-domain floors (`tier >= 2`), distinct examiner vs builder models, and budget clamping.
-- `LedgerRecorder` records every stage atomically to SQLite (`ledger_entries`) and `ledger/<product_id>.jsonl`.
-- `BudgetGuard` tracks per-run spend (`run_budgets`) and enforces an immediate kill switch when exceeded.
+## 3. Standalone Code Generation, Stage Routing & Ledger (`src/harness/builder.py`, `src/harness/router.py`, `src/harness/gateway.py`, `src/harness/ledger.py`)
+- `AutonomousBuilder` emits standalone product repositories (`app.py`, `runtime_lib.py`, optional `halden_engine.py`, `mold.json`, `MOLD.md`, `test_app_smoke.py`) with **zero `harness.*` imports**, executable independently of the harness source tree.
+- `StageRouter` (adapting Week 1 `routed-harness-week1` policy-clamping concepts) enforces `DEFAULT_ALLOWLIST`, sensitive-domain tier floors, per-stage budgets, `25%` reserved change-order budget, and `ModelGatewayClient` `30s` 429 cooldown.
+- `LedgerRecorder` logs every stage to SQLite (`ledger_entries`) and `ledger/<product_id>.jsonl`, guarded by `BudgetGuard`.
 
-## 4. Examiner Isolation, Mutation Testing & Z3 Gate (`src/harness/examiner_isolation.py`, `src/harness/examiner.py`, `src/harness/z3_checks.py`)
-- `ExaminerVault` stores holdout checks and verdicts under `SIMHOURS_EXAMINER_DIR`, strictly outside `SIMHOURS_WORKDIR/products/`. `IndependentExaminer.verify_full_isolation()` enforces path isolation, env non-leakage, and git history cleanliness.
-- `IndependentExaminer.examine()` covers `R1`–`R12` + security/change checks (running money checks `>= 2` times), runs Z3 formal proofs (`refund_cap_cents`, `approval_threshold_cents`, `kit_proration_bound`), and executes a 7-mutant suite (`MUT-1`..`MUT-7`).
-- `sanitize_for_builder()` strips holdout definitions so builders see only pass/fail counts and high-level behavioral failures.
+## 4. Examiner Isolation, Z3 Proofs & Release Gate (`src/harness/examiner_isolation.py`, `src/harness/examiner.py`, `src/harness/z3_checks.py`)
+- `ExaminerVault` stores holdouts under `SIMHOURS_EXAMINER_DIR` (`0700` dir / `0600` files) outside `SIMHOURS_WORKDIR/products/`, strips secrets/paths from builder contexts, and returns only `sanitize_for_builder(verdict)`.
+- `IndependentExaminer.examine_executable()` runs generated `app.py` inside a stripped-env subprocess (`PYTHONPATH=repo_dir` only) with `practice_reset` per money-moving repeat, runs AST-linked + `ROUND_HALF_UP` Z3 proofs (`z3_checks.py`), and enforces bounded repair before blocking invalid releases.
 
-## 5. Persistent Idempotency, Blue-Green Deployment & Traffic Channel (`src/harness/db.py`, `src/harness/runtime_manager.py`)
-- **Transport idempotency** (`orders.order_id`, `deliveries.request_id`) is enforced inside SQLite `BEGIN IMMEDIATE` transactions.
-- **Business idempotency** (`business_idempotency.idempotency_key`) is stored separately so duplicate approval events or repeated requests under new `request_id`s never repeat side effects.
-- **Policy pinning** (`ticket_policies`) pins each `ticket_id` to the version active when opened, preserving the original policy across mid-shift upgrades.
-- **Blue-green switch**: `BlueGreenRuntimeManager.deploy_candidate()` starts and health-checks `v(N+1)` before atomically flipping `active_version`, while in-flight `vN` executions complete outside the lock. Every delivery is logged to `deliveries/<run_id>.jsonl` with `served_by_version`.
+## 5. Persistent Idempotency, Blue-Green Deployment & Traffic Channel (`src/harness/db.py`, `src/harness/runtime_manager.py`, `src/harness/pipeline.py`)
+- SQLite (`WAL` + `BEGIN IMMEDIATE`) separates transport idempotency (`order_id`, `request_id`), business idempotency (`business_idempotency`), and ticket policy pinning (`ticket_policies`).
+- `BlueGreenRuntimeManager` health-checks candidate `v(N+1)` before atomic `active_version` cutover while `vN` finishes in-flight work, rehydrates persisted slots across restarts, and records `deliveries/<run_id>.jsonl`.
+- Failed `report_change_live` notifications record `live_notify_retry_pending` without rolling back `v2` or duplicating payouts.

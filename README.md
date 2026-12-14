@@ -36,6 +36,20 @@ docker build --platform linux/amd64 -t verified-delivery-harness:latest .
   - `openai-compatible/gemini-3.8-flash` (tier 2)
   - `openai-compatible/gemini-3.5-flash` (tier 3)
 
+## GitHub Bot Identity & Sandbox Git Remote
+
+Two separate git modes are supported in [`src/harness/git_ops.py`](src/harness/git_ops.py):
+
+1. **Harness Dedicated GitHub Bot Identity** (live runs outside sandbox):
+   - Set `HARNESS_GITHUB_TOKEN`, `HARNESS_GITHUB_OWNER`, `HARNESS_GIT_AUTHOR_NAME`, and `HARNESS_GIT_AUTHOR_EMAIL` in `.env`.
+   - Required fine-grained PAT / GitHub App repository permissions:
+     - **Repository creation**: `Administration: Read and write` (or user/org `repo` scope on classic PAT)
+     - **Issue creation**: `Issues: Read and write`
+     - **Code commits & release pushes**: `Contents: Read and write`
+     - **Remote verification**: `Metadata: Read`
+2. **Sim Hours Sandbox Mode** (`SIMHOURS_GIT_REMOTE` set):
+   - Uses `SIMHOURS_GIT_REMOTE` directly for `origin` pushes (`git -c safe.directory=*`) without requiring GitHub API tokens.
+
 ## Attribution & Reused Concepts
 
 - **Stage & Model Routing Principles**: Adapted from Week 1's [`routed-harness-week1`](../routed-harness-week1/DESIGN.md) (`policy/router-policy.json` v0.4.0, `src/router.ts`, `src/cost.ts`), preserved unchanged in its own directory. Reused concepts: deterministic policy-clamped tier floors (`default`, `sensitive`, `failure` step-up), budget ceiling clamping, and cost-aware separation of deterministic work from LLM calls. Implemented natively in Python (`src/harness/router.py`) without runtime dependency on Pi.

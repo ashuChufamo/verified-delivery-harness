@@ -1,45 +1,54 @@
-# Grading Readiness Matrix (All Four Submissions)
-
-This document maps every official rubric row across all four Week 2 submissions to verified executable evidence and clearly distinguishes **local/synthetic verification** from **live Sim Hours evidence**.
+# Grading Readiness Matrix (Strict Phase 3B Audit)
 
 ---
 
-## 1. Interim: The Halden Trail Run (Due Wednesday 20:00 UTC)
+## A. Wednesday Halden Trail Interim (Sim Hours)
 - **End to end**:
-  - Local & Docker front door (`src/harness/server.py`, `src/harness/auth.py`): Bearer + `X-SimHours-Signature` HMAC-SHA256 verified (`tests/test_auth.py`, `tests/test_front_door_mcp.py`, `tests/test_realworld_mcp_and_routing.py`).
-  - Public `ngrok` tunnel verified at `https://1462-196-189-145-229.ngrok-free.app/mcp` (`/healthz` `200 OK`).
-  - Blue-green change-over and restart recovery verified (`tests/test_halden_policy_e1_to_e10_and_boundaries.py`).
-  - **Live Sim Hours Status**: Awaiting `SIMHOURS_REGISTRATION_SECRET` configuration to run the 5-minute contract check; `3/3` scored runs remain untouched.
+  - Implementation: `FastAPI` + `MCPServer` front door (`server.py`, `auth.py`), `WorldClient` (`world_client.py`), `BlueGreenRuntimeManager` (`runtime_manager.py`).
+  - Evidence: `tests/test_front_door_mcp.py`, `tests/test_realworld_mcp_and_routing.py`, public `ngrok` `/healthz` `200 OK`.
+  - Remaining weakness: Live 5-min contract check not yet executed in Sim Hours.
+  - Required action: Set `SIMHOURS_REGISTRATION_SECRET` in `.env`, restart server, pass contract check, then run Halden Trail Run 1.
+  - **Defensible 5/5 currently?**: **Not yet (pending live contract check & Run 1)**; technically ready once secret is set.
 - **Results on the solved case**:
-  - All `R1`–`R12` rules, `E1`–`E10` examples, 17 boundary/adversarial cases, and post-change `E1` & `E3` (`$167.20`) verified (`tests/test_halden_policy_e1_to_e10_and_boundaries.py`).
-  - 40-ticket / 46-delivery **LOCAL SIMULATION** (`scripts/run_local_simulation.py`) reconciled via `scripts/audit_evidence.py`.
-- **Understanding (Parrot Interview)**:
-  - Maintained continuously in `INTERVIEW_SOURCE_OF_TRUTH.md` (exact function names, execution order, R6-vs-bonus reconciliation, change-over pinning, and gaps).
+  - Implementation: `R1`–`R12` + `v2` holiday policy (`halden_trail.py`), Mold-driven `PolicyConfig.from_mold()`, integer cents, `virtual_now`, untrusted NLU separation.
+  - Evidence: `tests/test_halden_policy_e1_to_e10_and_boundaries.py` (`E1`–`E10` + 17 boundary/adversarial cases), `scripts/run_local_simulation.py` (40 synthetic tickets / 46 deliveries).
+  - Remaining weakness: Mock world schemas may differ slightly from live Halden world tool schemas (mitigated via `tools/list` & tolerant response parsing).
+  - **Defensible 5/5 currently?**: **Locally yes; live Sim Hours pending Run 1.**
+- **Understanding**:
+  - Evidence: `INTERVIEW_SOURCE_OF_TRUTH.md` synchronized with exact functions, R6-vs-bonus reconciliation, and change-over flow.
+  - **Defensible 5/5 currently?**: **Yes.**
 
 ---
 
-## 2. Final 1: Friday Unseen Client Run (Due Saturday 20:00 UTC)
-- **Discovery & Outcomes**:
-  - Domain-independent `DiscoveryEngine` (`src/harness/discovery.py`) calls `world_brief`, `tools/list`, and `world_ask` (`<= 60` questions), detects conflicts/missing requirements, compiles validated 14-section `Mold` (`src/harness/mold.py`), and drives `MoldDrivenApp` (`src/harness/policy_runtime.py`).
-  - Demonstrated across two synthetic unseen domains (`tests/test_unseen_domains.py`: Appointment Scheduling & Inventory Replenishment) with zero scenario-specific branches in shared orchestration.
-  - **Gap for Friday**: For arbitrary non-Halden domains where `world_brief` provides unstructured rules only in prose rather than structured rules, LLM-assisted rule synthesis via `ModelGatewayClient` during `analyse_mold` / `implement` will need live gateway testing once `SIMHOURS_MODEL_*` is available.
+## B. Friday Unseen-Client Live Run (Sim Hours)
+- **Discovery, Outcomes & Safety**:
+  - Implementation: `DiscoveryEngine` + `compile_rules_from_prose()` + optional `ModelGatewayClient` synthesis + `AutonomousBuilder` standalone codegen + `MoldDrivenApp`.
+  - Evidence: Rehearsals A & B (`tests/test_unseen_domains.py`) + Blind 4th-domain `Apex Field Equipment` (`tests/test_blind_generalization.py`) including prose-only, stakeholder mutation, and mock LLM gateway.
+  - Remaining weakness: Live `SIMHOURS_MODEL_*` LLM gateway has not yet been tested; complex unseen prose rules without a live LLM depend on `compile_rules_from_prose()` regex/pattern coverage.
+  - **Defensible 5/5 currently?**: **Partial (strong deterministic/prose & mock-gateway foundation; needs live metered gateway test on an unseen prose domain).**
 - **Live Operation**:
-  - Transport (`order_id`, `request_id`) + business (`business_idempotency`) idempotency (`src/harness/db.py`), 503/timeout retries (`src/harness/world_client.py`), ticket policy pinning, and zero-downtime blue-green cutover (`src/harness/runtime_manager.py`).
+  - Implementation: SQLite `BEGIN IMMEDIATE` transport + business idempotency, `BlueGreenRuntimeManager`, `ticket_policies` pinning, `live_notify_retry_pending`.
+  - Evidence: `tests/test_changeover_stress.py`, `tests/test_db_idempotency.py`.
+  - **Defensible 5/5 currently?**: **Yes (architecture & stress verified locally; live shift pending Friday).**
 
 ---
 
-## 3. Final 2: Sandbox Run (`linux/amd64` OCI Container, Due Saturday 20:00 UTC)
-- **Runs on its own & Built inside the sandbox**:
-  - `Dockerfile` targets `linux/amd64`, serves `$PORT` on `0.0.0.0`, uses pinned `requirements.txt`, embeds zero personal credentials, and runs generated apps in-process (no Docker-in-Docker).
-  - Verified inside strict `--network none` container (`scripts/verify_docker_sandbox.py`: `370,252,960` bytes, `505.4s` build, `1.684s` startup, `3.072s` execution, `81.51MiB` RAM, `412K` disk) using `PORT`, `SIMHOURS_WORKDIR`, `SIMHOURS_EXAMINER_DIR`, `SIMHOURS_GIT_REMOTE`, `SIMHOURS_MODEL_*`, and `SIMHOURS_BUDGET_USD`, pushing both `v1` and `v2` release commits to `SIMHOURS_GIT_REMOTE`.
-  - **Gap**: Needs push to Sim Hours container registry and live sandbox run once Friday opens / registry credentials are used.
+## C. Saturday Sandbox Evaluation (`linux/amd64` Container)
+- **Runs on its own & Built inside sandbox**:
+  - Implementation: `Dockerfile` (`python:3.12-slim`, `git config safe.directory '*'`, `uvicorn --port $PORT`).
+  - Evidence: `scripts/verify_restricted_network_sandbox.py` (`--internal` Docker network, external internet blocked, `SIMHOURS_MODEL_OPENAI_BASE_URL` called, `v1` & `v2` commits in `SIMHOURS_GIT_REMOTE`, `67.96MiB` RAM, `468K` disk).
+  - Remaining weakness: Not yet pushed to Sim Hours registry or executed in Sim Hours' actual sandbox.
+  - **Defensible 5/5 currently?**: **Container build & restricted-network integration verified; registry push & live sandbox run pending.**
+- **Cost & Live Operation**:
+  - Evidence: `scripts/benchmark_routing.py` shows deterministic app at `$0.00/delivery` (`$0.004395` build/change total on mock gateway vs `$0.0810` single-model baseline).
+  - **Defensible 5/5 currently?**: **Pending live metered Sim Hours run.**
 
 ---
 
-## 4. Final 3: Code & Records (Due Saturday 20:00 UTC)
-- **Discovery and molds**: `conversations/` JSONL provenance + `mold.json` / `MOLD.md` with `confirmed` vs `default` status, reason, and `check_id` (`src/harness/discovery.py`, `src/harness/mold.py`).
-- **Build and traceability**: Harness-owned repos/issues/commits (`src/harness/git_ops.py`) with Friday `2026-12-18T06:00:00Z` timestamp gate, `RELEASES.md`, `ledger/`, and single automated audit command `scripts/audit_evidence.py`.
-- **Checks and gate**: `ExaminerVault` (`src/harness/examiner_isolation.py`) + `IndependentExaminer` (`src/harness/examiner.py`) running generated `app.py` in isolated subprocesses against `practice_reset`, `33/33` checks (`2×` money repeats), `Z3` formal proofs (`src/harness/z3_checks.py`), `7/7` executable mutants caught, and verified release gate blocking broken builds (`tests/test_discovery_and_examiner.py`).
-- **Deployment and traffic**: `BlueGreenRuntimeManager` + `deliveries/` JSONL attribution + SQLite persistence across restarts.
-- **Routing and cost**: `StageRouter` + `ModelGatewayClient` (`src/harness/router.py`, `src/harness/gateway.py`) with Week 1 attribution (`routed-harness-week1` preserved untouched), allowlist, stage budgets, reserved change-order budget, and 429 cooldown.
-- **Claims & Sync**: `CLAIMS.md` honest gap disclosures; `scripts/verify_repo_sync.py` enforces `local HEAD == origin/main`.
+## D. Saturday Code & Evidence Evaluation
+- **Discovery and molds**: `conversations/` JSONL + 14-section `mold.json`/`MOLD.md` with `confirmed`/`default` + reasons (`tests/test_discovery_and_examiner.py`). **5/5 ready (once live runs populate `conversations/`)**.
+- **Build and traceability**: `git_ops.py` + `ISSUES.jsonl` + `RELEASES.md` + `ledger/` + `scripts/audit_evidence.py` + Friday `2026-12-18T06:00:00Z` gate. **Weakness**: `HARNESS_GITHUB_TOKEN` not yet set for live GitHub repo/issue creation. **4/5 until bot token configured, 5/5 once configured.**
+- **Checks and gate**: `ExaminerVault` (`0700`/`0600`), stripped-env standalone subprocess execution, `practice_reset`, `7/7` executable mutants (`returns_and_refunds`), AST-linked Z3 proofs (`z3_checks.py`), gate blocking broken builds. **Weakness**: Unseen domains run Mold-derived boundary checks rather than custom 7-mutant suites. **5/5 for Halden, strong 4–5/5 general.**
+- **Deployment and traffic**: `BlueGreenRuntimeManager`, `deliveries/` attribution, `tests/test_changeover_stress.py`. **5/5 ready.**
+- **Routing and cost**: `StageRouter` + `ModelGatewayClient` + `RESULTS.md` + `scripts/benchmark_routing.py` (mock gateway; needs live gateway measurements on Friday). **4/5 until live gateway ledger captured.**
+- **Claims**: `CLAIMS.md` cites verified files and explicitly discloses all gaps & limitations. **5/5 ready.**
