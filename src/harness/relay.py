@@ -92,7 +92,10 @@ async def handle_relay_item(
     if not msg_id:
         return
 
-    ack = await client.call_tool("endpoint_inbox_ack", {"message_id": msg_id}, timeout_seconds=10.0)
+    ack_task = asyncio.create_task(
+        client.call_tool("endpoint_inbox_ack", {"message_id": msg_id}, timeout_seconds=10.0)
+    )
+    ack = await ack_task
     if isinstance(ack, dict) and ack.get("acked") is False:
         return
 
@@ -180,7 +183,7 @@ async def run_relay_loop(
     try:
         while not stop_event.is_set():
             try:
-                res = await client.call_tool("endpoint_inbox_next", {"wait_s": 20}, timeout_seconds=30.0)
+                res = await client.call_tool("endpoint_inbox_next", {"wait_s": 10}, timeout_seconds=18.0)
                 item = res.get("item") if isinstance(res, dict) else None
                 if isinstance(item, dict):
                     t = asyncio.create_task(
@@ -198,9 +201,9 @@ async def run_relay_loop(
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Relay poll error: %s", exc)
+                logger.warning("Relay poll error (%s): %r", type(exc).__name__, exc)
                 await client.aclose()
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.1)
     finally:
         for t in list(in_flight):
             t.cancel()
