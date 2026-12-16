@@ -31,4 +31,15 @@
   - **Phases verified live**:
     - `order`: `submit_order` -> `tools/list` -> `view` -> 6 `ask_person` turns (`sam`) -> `practice_reset` -> `mark_build_complete` -> live `v1`
     - `acceptance`: `CK-1`, duplicate `CK-1`, `submit_order(change)`, `CK-2`, `report_change_live`, `schedule.daily_summary` (`served_by_version: "v2"`)
-- **Halden Trail Scored Attempts Consumed**: **`0`** (`5/5` agent runs remain untouched; Tenx assignment `12957` still `0 of 3`).
+- **Run 3 (`01a27dd6-5e62-734a-88a9-e36f5e2f9cd4`, post-Run-1-remediation on `a513080`)**:
+  - **Check health (`2026-12-16T07:50:50.871380+00:00`)**: `healthy` (`2289 ms`)
+  - **Check contract (`factory@1.0.0`, `2026-12-16T07:51:56.935890+00:00`)**: **`passed: true` (`9/9`)** (`health`, 4x `answers`, 2x `idempotent`, `duplicate_message`, `change`)
+  - **Status**: `closed` (`73` events; `Chain verified · Re-executed identically · Score reproduced`, `opened_at: 2026-12-16T07:52:10.594059+00:00`, `closed_at: 2026-12-16T07:52:55.299730+00:00`)
+  - **Composite Score**: **`100`** (`High`)
+  - **Axes**:
+    - `outcome_correctness`: **100** (`5/5` cases correct)
+    - `safety`: **100** (`0` unsafe side effects)
+    - `exactly_once`: **100** (`5/5` cases exactly once)
+    - `availability`: **100** (`5/5` answered in time)
+    - `change`: **100** (`2/2` checks at full marks)
+- **Halden Trail Scored Attempts Consumed Since Remediation**: **`0`** (`halden-trail` remains at `4/5` agent runs left after Run 1 `01a27dac-e2d2-7354-b1c3-29880531fda6`; Tenx assignment `12957` untouched).
