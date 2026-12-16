@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -23,19 +24,29 @@ class RelayClient:
         self.relay_url = relay_url
         self.relay_key = relay_key
         self._rpc_id = 0
-        self._client: httpx.AsyncClient | None = None
+        self._poll_client: httpx.AsyncClient | None = None
+        self._reply_client: httpx.AsyncClient | None = None
 
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+    def _get_client(self, *, is_poll: bool) -> httpx.AsyncClient:
+        attr = "_poll_client" if is_poll else "_reply_client"
+        cli: httpx.AsyncClient | None = getattr(self, attr)
+        if cli is None or cli.is_closed:
+            cli = httpx.AsyncClient(
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=30.0),
             )
-        return self._client
+            setattr(self, attr, cli)
+        return cli
+
+    async def aclose_poll(self) -> None:
+        if self._poll_client is not None and not self._poll_client.is_closed:
+            await self._poll_client.aclose()
+            self._poll_client = None
 
     async def aclose(self) -> None:
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+        await self.aclose_poll()
+        if self._reply_client is not None and not self._reply_client.is_closed:
+            await self._reply_client.aclose()
+            self._reply_client = None
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], *, timeout_seconds: float = 35.0
@@ -52,7 +63,8 @@ class RelayClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        client = self._get_client()
+        is_poll = name == "endpoint_inbox_next"
+        client = self._get_client(is_poll=is_poll)
         resp = await client.post(self.relay_url, headers=headers, json=payload, timeout=timeout_seconds)
         resp.raise_for_status()
         ctype = resp.headers.get("content-type", "")
@@ -88,20 +100,23 @@ async def handle_relay_item(
     harness_version: str,
 ) -> None:
     """Acknowledge, process once, and reply to a single Relay inbox item."""
+    t_start = time.perf_counter()
     msg_id = str(item.get("message_id") or item.get("id") or "")
     if not msg_id:
         return
 
-    ack_task = asyncio.create_task(
-        client.call_tool("endpoint_inbox_ack", {"message_id": msg_id}, timeout_seconds=10.0)
-    )
-    ack = await ack_task
-    if isinstance(ack, dict) and ack.get("acked") is False:
-        return
-
     kind = str(item.get("kind") or "call")
-    tool_hint = item.get("tool") or item.get("name") or (item.get("params") or {}).get("name")
+    tool_hint = str(item.get("tool") or item.get("name") or (item.get("params") or {}).get("name") or "")
     print(f"[relay] recv msg_id={msg_id} kind={kind!r} tool={tool_hint!r} keys={sorted(item.keys())}", flush=True)
+
+    ack_task = asyncio.create_task(
+        client.call_tool("endpoint_inbox_ack", {"message_id": msg_id}, timeout_seconds=15.0)
+    )
+    fast_overlap = kind in {"health", "probe"} or tool_hint in {"describe", "order_status", "submit_order"}
+    if not fast_overlap:
+        ack = await ack_task
+        if isinstance(ack, dict) and ack.get("acked") is False:
+            return
     try:
         if kind in {"health", "probe"} and not tool_hint:
             output = await invoke_tool("describe", {})
@@ -135,11 +150,22 @@ async def handle_relay_item(
         encoded = json.dumps(output).encode("utf-8")
         if len(encoded) > 64000 and isinstance(output, dict) and isinstance(output.get("summary"), str):
             output = {**output, "summary": output["summary"][:1500]}
-        print(f"[relay] reply msg_id={msg_id} output={output}", flush=True)
-        await client.call_tool(
-            "endpoint_reply", {"message_id": msg_id, "output": output}, timeout_seconds=15.0
+        reply_coro = client.call_tool(
+            "endpoint_reply", {"message_id": msg_id, "output": output}, timeout_seconds=18.0
         )
+        if fast_overlap:
+            reply_res, ack_res = await asyncio.gather(reply_coro, ack_task, return_exceptions=True)
+            if isinstance(ack_res, Exception):
+                logger.debug("Relay ack note for %s: %r", msg_id, ack_res)
+            if isinstance(reply_res, Exception):
+                raise reply_res
+        else:
+            await reply_coro
+        elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+        print(f"[relay] reply msg_id={msg_id} ({elapsed_ms} ms) output={output}", flush=True)
     except DeliveryBoundaryError as exc:
+        if not ack_task.done():
+            ack_task.cancel()
         logger.warning("Relay item %s failed at delivery boundary: %s", msg_id, exc)
         try:
             await client.call_tool(
@@ -157,6 +183,8 @@ async def handle_relay_item(
         except Exception:
             pass
     except Exception as exc:
+        if not ack_task.done():
+            ack_task.cancel()
         logger.exception("Relay item %s failed", msg_id)
         try:
             await client.call_tool(
@@ -183,7 +211,7 @@ async def run_relay_loop(
     try:
         while not stop_event.is_set():
             try:
-                res = await client.call_tool("endpoint_inbox_next", {"wait_s": 10}, timeout_seconds=18.0)
+                res = await client.call_tool("endpoint_inbox_next", {"wait_s": 8}, timeout_seconds=25.0)
                 item = res.get("item") if isinstance(res, dict) else None
                 if isinstance(item, dict):
                     t = asyncio.create_task(
@@ -202,8 +230,8 @@ async def run_relay_loop(
                 break
             except Exception as exc:
                 logger.warning("Relay poll error (%s): %r", type(exc).__name__, exc)
-                await client.aclose()
-                await asyncio.sleep(0.1)
+                await client.aclose_poll()
+                await asyncio.sleep(0.05)
     finally:
         for t in list(in_flight):
             t.cancel()
