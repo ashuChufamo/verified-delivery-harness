@@ -75,6 +75,7 @@ class WorldClient:
         self.app_token = app_token
         self.conversations_dir = conversations_dir
         self.conversations_dir.mkdir(parents=True, exist_ok=True)
+        self.trace_dir = self.conversations_dir.parent / "deliveries" / "world_traces"
         self.product_id = product_id
         self.run_id = run_id
         self.expires_at = expires_at
@@ -83,6 +84,38 @@ class WorldClient:
         self._tool_names: set[str] | None = None
         self._ask_tool: str | None = None
         self.last_retry_count = 0
+
+    @classmethod
+    def _sanitize_trace_value(cls, val: Any, *, field_name: str = "") -> Any:
+        key_l = field_name.lower()
+        if any(s in key_l for s in ("secret", "token", "authorization", "password", "api_key")):
+            return "[REDACTED]"
+        if key_l in {"email", "customer_email", "to", "recipient_email"}:
+            return "[REDACTED_EMAIL]"
+        if isinstance(val, dict):
+            return {
+                str(k): cls._sanitize_trace_value(v, field_name=str(k))
+                for k, v in val.items()
+            }
+        if isinstance(val, list):
+            return [cls._sanitize_trace_value(item, field_name=field_name) for item in val]
+        if isinstance(val, str):
+            for prefix in ("whsec_", "swrelay.v1.", "swanrun.v1.", "sk-or-v1-", "ghp_", "github_pat_"):
+                if prefix in val:
+                    return "[REDACTED]"
+            return val[:1200] + ("..." if len(val) > 1200 else "")
+        return val
+
+    def _record_world_trace(self, entry: dict[str, Any]) -> None:
+        try:
+            self.trace_dir.mkdir(parents=True, exist_ok=True)
+            target = self.trace_dir / f"{self.run_id}.jsonl"
+            clean = self._sanitize_trace_value(entry)
+            with self._file_lock:
+                with target.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(clean) + "\n")
+        except Exception:
+            pass
 
     def is_token_expired(self, now_utc: datetime | None = None) -> bool:
         if not self.expires_at:
@@ -265,6 +298,18 @@ class WorldClient:
         if isinstance(res, dict) and isinstance(res.get("tools"), list):
             tools = list(res["tools"])
             self._tool_names = {str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name")}
+            try:
+                self.trace_dir.mkdir(parents=True, exist_ok=True)
+                schema_path = self.trace_dir / f"{self.run_id}_tools.json"
+                if not schema_path.exists():
+                    with self._file_lock:
+                        if not schema_path.exists():
+                            schema_path.write_text(
+                                json.dumps(self._sanitize_trace_value(tools), indent=2),
+                                encoding="utf-8",
+                            )
+            except Exception:
+                pass
             return tools
         return []
 
@@ -284,16 +329,47 @@ class WorldClient:
                 f"Security violation: {tool_name} must never use app_token",
                 tool_name=tool_name,
             )
-        return await self._post_rpc(
-            "tools/call",
-            {"name": tool_name, "arguments": arguments or {}},
-            use_app_token=use_app_token,
-            max_attempts=max_attempts,
-            timeout_seconds=timeout_seconds,
-            deadline_seconds=deadline_seconds,
-            expect_tool_envelope=True,
-            tool_label=tool_name,
-        )
+        args = arguments or {}
+        try:
+            res = await self._post_rpc(
+                "tools/call",
+                {"name": tool_name, "arguments": args},
+                use_app_token=use_app_token,
+                max_attempts=max_attempts,
+                timeout_seconds=timeout_seconds,
+                deadline_seconds=deadline_seconds,
+                expect_tool_envelope=True,
+                tool_label=tool_name,
+            )
+            self._record_world_trace(
+                {
+                    "timestamp": utc_now_iso(),
+                    "run_id": self.run_id,
+                    "product_id": self.product_id,
+                    "tool_name": tool_name,
+                    "use_app_token": use_app_token,
+                    "retry_count": self.last_retry_count,
+                    "arguments": args,
+                    "ok": True,
+                    "result": res,
+                }
+            )
+            return res
+        except Exception as exc:
+            self._record_world_trace(
+                {
+                    "timestamp": utc_now_iso(),
+                    "run_id": self.run_id,
+                    "product_id": self.product_id,
+                    "tool_name": tool_name,
+                    "use_app_token": use_app_token,
+                    "retry_count": getattr(exc, "retry_count", self.last_retry_count),
+                    "arguments": args,
+                    "ok": False,
+                    "error": str(exc),
+                }
+            )
+            raise
 
     @classmethod
     def _parse_mcp_response(

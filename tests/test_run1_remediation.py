@@ -374,3 +374,35 @@ async def test_examiner_detects_live_schema_bug_and_blocks_mutant(tmp_path: Path
     )
     assert dec.outcome_kind == "refund"
     assert dec.payout_cents == 1600
+
+
+def test_world_client_sanitized_trace_capture(tmp_path: Path) -> None:
+    conv_dir = tmp_path / "conversations"
+    wc = WorldClient(
+        mcp_url="https://example.invalid/mcp",
+        factory_token="fact-tok",
+        app_token="app-tok",
+        conversations_dir=conv_dir,
+        product_id="halden-trail",
+        run_id="run-trace-1",
+    )
+    wc._record_world_trace(
+        {
+            "tool_name": "payments_get_order",
+            "arguments": {"order_id": "HO-131", "api_key": "secret-val"},
+            "result": {
+                "order": {
+                    "id": "HO-131",
+                    "email": "customer@example.com",
+                    "delivered_on": "2026-12-08",
+                    "lines": {"L1": {"paid": 2400, "list_price": 2400}},
+                }
+            },
+        }
+    )
+    trace_file = tmp_path / "deliveries" / "world_traces" / "run-trace-1.jsonl"
+    assert trace_file.exists()
+    rec = json.loads(trace_file.read_text(encoding="utf-8").strip())
+    assert rec["arguments"]["api_key"] == "[REDACTED]"
+    assert rec["result"]["order"]["email"] == "[REDACTED_EMAIL]"
+    assert rec["result"]["order"]["lines"]["L1"]["paid"] == 2400
