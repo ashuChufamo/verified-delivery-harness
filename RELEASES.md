@@ -6,3 +6,5 @@
 | halden-trail | v2 | `0329be4adc093e520753c97fb3054d4a15110d48` | 2026-12-16T07:11:26.920907+00:00 | `01a27dac-e2d2-7354-b1c3-29880531fda6` | https://github.com/ashuChufamo/verified-delivery-harness |
 | halden-trail | v1 | `d931801931a1ff7aa4dd4df1ed9224191334b7e1` | 2026-12-16T08:11:00.917232+00:00 | `01a27de6-a859-74e1-8032-f88a70eb27d0` | https://github.com/ashuChufamo/verified-delivery-harness |
 | halden-trail | v2 | `9909e0ef8c93ca09e2e1f52963548750a5cceb13` | 2026-12-16T08:15:19.554572+00:00 | `01a27de6-a859-74e1-8032-f88a70eb27d0` | https://github.com/ashuChufamo/verified-delivery-harness |
+| halden-trail | v1 | `6a61863a9e3f69c4764cbd51a8dac075d717e6bf` | 2026-12-16T13:25:35.300272+00:00 | `01a27f05-05e7-7466-920c-bbaf694cf962` | https://github.com/ashuChufamo/verified-delivery-harness |
+| halden-trail | v2 | `7385ccbc6d22c27e0b86385b27a23f2eee2cf031` | 2026-12-16T13:29:57.063740+00:00 | `01a27f05-05e7-7466-920c-bbaf694cf962` | https://github.com/ashuChufamo/verified-delivery-harness |

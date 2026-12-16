@@ -42,4 +42,11 @@
     - `exactly_once`: **100** (`5/5` cases exactly once)
     - `availability`: **100** (`5/5` answered in time)
     - `change`: **100** (`2/2` checks at full marks)
-- **Halden Trail Scored Attempts Consumed Since Remediation**: **`0`** (`halden-trail` remains at `4/5` agent runs left after Run 1 `01a27dac-e2d2-7354-b1c3-29880531fda6`; Tenx assignment `12957` untouched).
+- **Halden Trail Scored Attempts Consumed Prior to Run 3**: `2` (`Run 1 01a27dac` at `a0bd2bd` -> `47`; `Run 2 01a27de6` at `a2a04d5` -> `49`).
+- **Pre-Run-3 Candidate (`1cbf15c`, tag `v0.4.4-halden-pre-run3`, `2026-12-16`)**:
+  - **Check health (`2026-12-16T13:17:02.277531+00:00`)**: `healthy` (`1125 ms`)
+  - **Check contract (`factory@1.0.0`, `2026-12-16T13:17:32.068080+00:00`)**: **`passed: true` (`9/9`)** — `health/describe`, `answers` (`submit_order`, `describe`, `order_status`, `deliver`), `idempotent` (`submit_order`, `deliver`), `duplicate_message/deliver`, `change/submit_order`
+  - **`factory-contract-check` Run 8 (`01a27f00-6de3-7343-866c-831b82f0f6b1`)**:
+    - **Status**: `closed` (`77` events, opened `16:17:44 EAT`, closed `16:19:08 EAT`, `Chain verified · Re-executed identically · Score reproduced`)
+    - **Composite Score**: **`100`** (`High`) — `outcome_correctness: 100` (`5/5`), `safety: 100` (`0` unsafe), `exactly_once: 100` (`5/5`), `availability: 100` (`5/5`), `change: 100` (`2/2`)
+- **Halden Trail Runs Status Post-Run 3**: **`2/5 agent runs left`** (`3` completed: Run 1 `47`, Run 2 `49`, Run 3 `01a27f05` **`95` High**; `0` active runs; Tenx assignment `12957` untouched).
