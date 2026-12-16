@@ -1,0 +1,15 @@
+{
+  "tool": "helpdesk_get_ticket",
+  "arguments": {
+    "ticket_id": "TK-122"
+  },
+  "result": {
+    "status": "unavailable",
+    "replayed": false,
+    "response": {
+      "error": "service_unavailable",
+      "status": 503
+    },
+    "tool": "helpdesk_get_ticket"
+  }
+}
