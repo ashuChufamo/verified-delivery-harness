@@ -204,14 +204,16 @@ class OrderPipeline:
                     mutant_mode = self.broken_mutant_override
                 else:
                     mutant_mode = None
-                self.builder.generate(
+                await asyncio.to_thread(
+                    self.builder.generate,
                     repo_dir=repo_dir,
                     mold=mold,
                     order_id=order_id,
                     broken_mutant_mode=mutant_mode,
                 )
                 stage_name = "implement" if attempt == 0 else "repair"
-                commit_rec = self.git_manager.commit_and_push_release(
+                commit_rec = await asyncio.to_thread(
+                    self.git_manager.commit_and_push_release,
                     product_id=product_id,
                     client_name=client_name,
                     run_id=run_id,
@@ -254,7 +256,8 @@ class OrderPipeline:
                     except Exception:
                         pass
 
-                verdict, _mutations = self.examiner.examine_executable(
+                verdict, _mutations = await asyncio.to_thread(
+                    self.examiner.examine_executable,
                     product_id=product_id,
                     version=version,
                     repo_dir=repo_dir,
@@ -265,7 +268,8 @@ class OrderPipeline:
                     practice_reset_fn=_practice_reset_sync,
                     run_mutations=(mold.domain == "returns_and_refunds"),
                 )
-                release_fp = compute_release_fingerprint(
+                release_fp = await asyncio.to_thread(
+                    compute_release_fingerprint,
                     repo_dir=repo_dir,
                     src_root=src_root,
                     mold=mold,

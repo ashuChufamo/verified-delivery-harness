@@ -199,7 +199,7 @@ def test_real_release_gate_blocks_broken_app_and_supports_repair(tmp_path: Path)
                 "virtual_now": "2026-12-14T10:00:00Z",
             },
         )
-        for _ in range(80):
+        for _ in range(400):
             st = _call(client, "order_status", {"order_id": "ord-broken"})
             if st["state"] in {"live", "failed"}:
                 break
@@ -225,7 +225,7 @@ def test_real_release_gate_blocks_broken_app_and_supports_repair(tmp_path: Path)
                 "virtual_now": "2026-12-14T10:00:00Z",
             },
         )
-        for _ in range(80):
+        for _ in range(400):
             st2 = _call(client, "order_status", {"order_id": "ord-repair"})
             if st2["state"] in {"live", "failed"}:
                 break

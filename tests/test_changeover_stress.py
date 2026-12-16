@@ -201,12 +201,12 @@ def test_failed_report_change_live_keeps_v2_serving_without_duplication(tmp_path
         with TestClient(app) as c:
             wobj = {"mcp_url": wurl, "factory_token": "fac", "app_token": "app"}
             call(c, "submit_order", {"order_id": "o1", "run_id": "r-rc", "kind": "new_product", "client_name": "Halden Trail", "request_text": "Refund desk", "world": wobj, "virtual_now": "2026-12-14T10:00:00Z"})
-            for _ in range(80):
+            for _ in range(400):
                 if call(c, "order_status", {"order_id": "o1"})["state"] == "live":
                     break
                 time.sleep(0.05)
             call(c, "submit_order", {"order_id": "o2", "run_id": "r-rc", "kind": "change", "product_id": "halden-trail", "client_name": "Halden Trail", "request_text": "Holiday policy: Orders delivered Nov 15 to Dec 31 get 45 days for a full refund. 10% bonus after label fee. Approval limit drops to $150.", "world": wobj, "virtual_now": "2026-12-14T12:00:00Z"})
-            for _ in range(80):
+            for _ in range(400):
                 st2 = call(c, "order_status", {"order_id": "o2"})
                 if st2["state"] in {"live", "failed"} and st2["stage"] in {"live", "live_notify_retry_pending", "failed"}:
                     break

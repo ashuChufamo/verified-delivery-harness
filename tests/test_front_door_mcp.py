@@ -129,7 +129,7 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
 
         # Wait briefly for background task to complete
         status = None
-        for _ in range(50):
+        for _ in range(400):
             status = _mcp_call(client, secret, "order_status", {"order_id": "ord-ht-1"})
             if status["state"] in {"live", "failed"}:
                 break
@@ -190,7 +190,7 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
             "virtual_now": "2026-12-14T12:00:00Z",
         }
         _mcp_call(client, secret, "submit_order", chg_args)
-        for _ in range(50):
+        for _ in range(400):
             st2 = _mcp_call(client, secret, "order_status", {"order_id": "ord-ht-2"})
             if st2["state"] in {"live", "failed"}:
                 break

@@ -589,7 +589,7 @@ def test_restart_while_approval_pending_and_failed_deployment_rollback(tmp_path:
                 "virtual_now": "2026-12-14T10:00:00Z",
             },
         )
-        for _ in range(50):
+        for _ in range(400):
             if _mcp_call(c1, secret, "order_status", {"order_id": "ord-1"})["state"] == "live":
                 break
             time.sleep(0.05)
@@ -659,7 +659,7 @@ def test_restart_while_approval_pending_and_failed_deployment_rollback(tmp_path:
             },
         )
         st2 = None
-        for _ in range(50):
+        for _ in range(400):
             st2 = _mcp_call(c2, secret, "order_status", {"order_id": "ord-2-fail"})
             if st2["state"] in {"live", "failed"}:
                 break
@@ -734,7 +734,7 @@ def test_duplicate_replacement_new_request_id_and_approval_without_ticket_id(tmp
                 "virtual_now": "2026-12-14T09:00:00Z",
             },
         )
-        for _ in range(50):
+        for _ in range(400):
             if _mcp_call(client, "s", "order_status", {"order_id": "ord-1"})["state"] in {"live", "failed"}:
                 break
             time.sleep(0.05)
@@ -798,7 +798,7 @@ def test_duplicate_replacement_new_request_id_and_approval_without_ticket_id(tmp
                 "virtual_now": "2026-12-14T11:00:00Z",
             },
         )
-        for _ in range(50):
+        for _ in range(400):
             if _mcp_call(client, "s", "order_status", {"order_id": "ord-2"})["state"] in {"live", "failed"}:
                 break
             time.sleep(0.05)
@@ -910,7 +910,7 @@ def test_live_simhours_schemas_standard_webhooks_and_hooks(tmp_path: Path):
             wh_id="wh-sub-1",
         )
         assert sub_r.status_code == 200
-        for _ in range(50):
+        for _ in range(400):
             st = json.loads(_std_call(client, "order_status", {"order_id": "ord-live-1"}, wh_id=f"wh-st-{time.time_ns()}").json()["result"]["content"][0]["text"])
             if st["state"] in {"live", "failed"}:
                 break

@@ -250,7 +250,7 @@ def run_local_simulation(root_dir: Path | None = None) -> dict[str, Any]:
                 "virtual_now": "2026-12-14T08:00:00Z",
             },
         )
-        for _ in range(50):
+        for _ in range(400):
             st1 = _mcp_call(client, secret, "order_status", {"order_id": "sim-ord-v1"})
             if st1["state"] in {"live", "failed"}:
                 break
@@ -308,7 +308,7 @@ def run_local_simulation(root_dir: Path | None = None) -> dict[str, Any]:
                 "virtual_now": "2026-12-14T12:00:00Z",
             },
         )
-        for _ in range(50):
+        for _ in range(400):
             st2 = _mcp_call(client, secret, "order_status", {"order_id": "sim-ord-v2"})
             if st2["state"] in {"live", "failed"}:
                 break
