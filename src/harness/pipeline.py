@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from harness.budget import BudgetGuard
-from harness.builder import AutonomousBuilder
+from harness.builder import AutonomousBuilder, compute_release_fingerprint
 from harness.config import HarnessConfig
 from harness.db import HarnessDB, utc_now_iso
 from harness.discovery import DiscoveryEngine
@@ -265,6 +265,16 @@ class OrderPipeline:
                     practice_reset_fn=_practice_reset_sync,
                     run_mutations=(mold.domain == "returns_and_refunds"),
                 )
+                release_fp = compute_release_fingerprint(
+                    repo_dir=repo_dir,
+                    src_root=src_root,
+                    mold=mold,
+                    product_git_sha=commit_rec.commit_sha,
+                )
+                if mold.domain == "returns_and_refunds" and not release_fp.get("engine_parity"):
+                    raise RuntimeError(
+                        f"Generated runtime parity mismatch on {product_id}@{version}: {release_fp}"
+                    )
                 self.ledger.record_stage(
                     run_id=run_id,
                     order_id=order_id,
@@ -282,6 +292,7 @@ class OrderPipeline:
                         "passed_checks": verdict.passed_checks,
                         "money_check_repeats": verdict.money_check_repeats,
                         "mutation_caught": f"{verdict.mutation_caught_count}/{verdict.mutation_total_count}",
+                        "release_fingerprint": release_fp,
                     },
                 )
                 if verdict.passed:
@@ -319,6 +330,7 @@ class OrderPipeline:
                 mold=mold_dict,
                 handler=handler,
                 health_check_fn=hc_fn,
+                fingerprint=release_fp,
             )
             repo_url_val = (
                 commit_rec.repo_url

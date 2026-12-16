@@ -53,18 +53,46 @@ def first_present(obj: dict[str, Any] | None, *keys: str, default: Any = None) -
     return default
 
 
-def unwrap_data_envelope(raw: Any, key: str | None = None) -> Any:
-    """Unwrap nested {"data": ...} or {key: ...} wrappers without discarding sibling fields."""
+def _raise_if_envelope_error(obj: Any, *, tool: str) -> None:
+    if not isinstance(obj, dict):
+        return
+    status_val = obj.get("status")
+    err_val = obj.get("error")
+    if (
+        obj.get("ok") is False
+        or (err_val is not None and err_val != "")
+        or status_val in {429, 502, 503, 504, "unavailable", "error"}
+    ):
+        raise LiveSchemaValidationError(
+            tool,
+            "envelope",
+            f"Error response envelope passed as payload (status={status_val!r}): {err_val or obj}",
+        )
+
+
+def unwrap_data_envelope(raw: Any, key: str | None = None, *, tool: str = "world") -> Any:
+    """Unwrap nested live `{"status", "response"}` or `{"data"}` or `{key}` wrappers cleanly."""
     cur = raw
-    for _ in range(3):
-        if isinstance(cur, dict) and isinstance(cur.get("data"), dict) and len(cur) <= 4:
-            if any(k in cur for k in ("ok", "error", "grade", "data")):
-                cur = cur["data"]
-                continue
-        if key and isinstance(cur, dict) and isinstance(cur.get(key), dict) and len(cur) == 1:
+    for _ in range(5):
+        if not isinstance(cur, dict):
+            break
+        _raise_if_envelope_error(cur, tool=tool)
+        if isinstance(cur.get("response"), (dict, list)) and any(
+            k in cur for k in ("status", "tool", "replayed")
+        ):
+            cur = cur["response"]
+            continue
+        if isinstance(cur.get("data"), (dict, list)) and len(cur) <= 5 and any(
+            k in cur for k in ("ok", "error", "grade", "data")
+        ):
+            cur = cur["data"]
+            continue
+        if key and isinstance(cur.get(key), dict) and len(cur) == 1:
             cur = cur[key]
             continue
         break
+    if isinstance(cur, dict):
+        _raise_if_envelope_error(cur, tool=tool)
     return cur
 
 
@@ -94,7 +122,7 @@ def normalize_ticket_payload(
 ) -> dict[str, Any]:
     """Normalize live or mock `helpdesk_get_ticket` responses into a canonical ticket dict."""
     fallback = dict(fallback_payload or {})
-    unwrapped = unwrap_data_envelope(raw)
+    unwrapped = unwrap_data_envelope(raw, tool="helpdesk_get_ticket")
     if raw is not None and not isinstance(unwrapped, dict):
         raise LiveSchemaValidationError(
             "helpdesk_get_ticket",
@@ -102,12 +130,6 @@ def normalize_ticket_payload(
             f"Expected dict response, got {type(unwrapped).__name__}",
         )
     top: dict[str, Any] = unwrapped if isinstance(unwrapped, dict) else {}
-    if isinstance(top.get("error"), (str, dict)) or top.get("ok") is False:
-        raise LiveSchemaValidationError(
-            "helpdesk_get_ticket",
-            "envelope",
-            f"Unwrapped error response passed as ticket: {top.get('error')}",
-        )
     nested: dict[str, Any] = top.get("ticket") if isinstance(top.get("ticket"), dict) else {}
 
     ticket_id = str(
@@ -239,14 +261,10 @@ def normalize_order_payload(
     """Normalize live/mock `payments_get_order` payloads without inventing financial/date values."""
     if raw is None:
         return None
-    unwrapped = unwrap_data_envelope(raw)
+    unwrapped = unwrap_data_envelope(raw, tool="payments_get_order")
     if not isinstance(unwrapped, dict):
         raise LiveSchemaValidationError(
             "payments_get_order", "order", f"Expected dict order payload, got {type(unwrapped).__name__}"
-        )
-    if unwrapped.get("ok") is False or isinstance(unwrapped.get("error"), (str, dict)):
-        raise LiveSchemaValidationError(
-            "payments_get_order", "envelope", f"Unwrapped error response passed as order: {unwrapped.get('error')}"
         )
 
     order = unwrapped.get("order") if isinstance(unwrapped.get("order"), dict) else unwrapped
@@ -403,9 +421,7 @@ def normalize_returns_count(raw: Any) -> int:
     if isinstance(unwrapped, list):
         return len(unwrapped)
     if isinstance(unwrapped, dict):
-        if isinstance(unwrapped.get("returns"), list):
-            return len(unwrapped["returns"])
-        for key in ("count", "returns_count", "total", "returns"):
+        for key in ("count", "returns_count", "total"):
             if key in unwrapped and unwrapped[key] is not None:
                 val = unwrapped[key]
                 if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
@@ -416,6 +432,15 @@ def normalize_returns_count(raw: Any) -> int:
                         return n
                 except (TypeError, ValueError) as exc:
                     raise LiveSchemaValidationError("helpdesk_customer_returns", key, f"Invalid count {val!r}") from exc
+        if isinstance(unwrapped.get("returns"), list):
+            return len(unwrapped["returns"])
+        if "returns" in unwrapped and unwrapped["returns"] is not None:
+            try:
+                n = int(unwrapped["returns"])
+                if n >= 0:
+                    return n
+            except (TypeError, ValueError) as exc:
+                raise LiveSchemaValidationError("helpdesk_customer_returns", "returns", f"Invalid count {unwrapped['returns']!r}") from exc
     return 0
 
 
@@ -758,9 +783,10 @@ class ToolSchemaRegistry:
     ) -> tuple[str, dict[str, Any]]:
         tool = self.select_tool("teamchat_request_approval")
         props, _, _ = self.tool_meta(tool)
+        clean_channel = channel.lstrip("#").strip() or "refund-approvals"
         if "subject" in props or "reason" in props:
             args: dict[str, Any] = {
-                "channel": channel.lstrip("#"),
+                "channel": clean_channel,
                 "subject": ticket_id,
                 "amount": int(amount_cents),
                 "reason": reason,
@@ -768,7 +794,7 @@ class ToolSchemaRegistry:
             }
         else:
             args = {
-                "channel": channel,
+                "channel": clean_channel,
                 "ticket_id": ticket_id,
                 "amount_cents": int(amount_cents),
                 "amount": float(Decimal(amount_cents) / Decimal(100)),
@@ -776,3 +802,27 @@ class ToolSchemaRegistry:
                 "idempotency_key": idempotency_key,
             }
         return tool, self.validate_and_prepare(tool, args)
+
+
+def canonical_json_sha256(obj: Any) -> str:
+    """Compute a stable SHA-256 hex digest for canonical JSON objects."""
+    import hashlib
+    import json
+
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_sources_sha256(paths: list[Any]) -> str:
+    """Compute a combined SHA-256 hex digest over sorted named source files."""
+    import hashlib
+    from pathlib import Path
+
+    h = hashlib.sha256()
+    for p in sorted(paths, key=lambda item: Path(item).name):
+        fp = Path(p)
+        h.update(fp.name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(fp.read_bytes() if fp.exists() else b"")
+        h.update(b"\x00")
+    return h.hexdigest()

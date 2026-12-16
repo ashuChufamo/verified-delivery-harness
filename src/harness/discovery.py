@@ -126,6 +126,8 @@ class DiscoveryEngine:
         if call_tool_fn is not None and "policy_list" in discovered_tool_names:
             try:
                 plist = await call_tool_fn("policy_list", {})
+                if isinstance(plist, dict) and isinstance(plist.get("response"), dict):
+                    plist = plist["response"]
                 pages_raw = plist.get("pages", plist) if isinstance(plist, dict) else plist
                 if isinstance(pages_raw, list):
                     for pg in pages_raw[:10]:
@@ -133,6 +135,8 @@ class DiscoveryEngine:
                         if pid_pg and "policy_read" in discovered_tool_names:
                             try:
                                 content = await call_tool_fn("policy_read", {"page_id": str(pid_pg)})
+                                if isinstance(content, dict) and isinstance(content.get("response"), dict):
+                                    content = content["response"]
                                 policy_pages.append(
                                     content if isinstance(content, dict) else {"page_id": str(pid_pg), "body": str(content)}
                                 )
@@ -266,33 +270,42 @@ class DiscoveryEngine:
                     "Missing requirement check: Are there any scheduled deliveries (`schedule.*`) or periodic tasks this app must execute?",
                 )
 
-        # Round 2B: Targeted edge/exception sweep (within 60-question budget) when not a tiny offline mock
+        # Round 2B: Targeted single-topic probes (avoid keyword collisions across personas, stay within 60-question budget)
         if not change_text and people:
+            it_p = self._find_person_by_bucket(people, "it")
             probe_specs = [
-                ("gift", sup or ops, "edge_gifts", "Edge-case check: How are gifts handled when returned by the recipient versus the buyer?"),
-                ("final sale", sup or ops, "edge_final_sale", "Edge-case check: Are clearance or final-sale items ever returnable (for example when defective), or always declined?"),
-                ("incomplete", sup or fin, "edge_incomplete", "Edge-case check: What fee or deduction applies if a returned item has missing parts or incomplete accessories, and is it taken before or after the label fee?"),
-                ("kit", sup or fin, "edge_kits", "Edge-case check: If a customer returns only part of a bundle or multi-part kit, how do we calculate the refund or credit?"),
-                ("settled", self._find_person_by_bucket(people, "it") or fin, "edge_settlement", "Edge-case check: Do refunds settle asynchronously via a refund.settled webhook, and what happens on duplicate deliveries or duplicate approval events?"),
-                ("mid-shift", ops or sup, "edge_changeover", "Edge-case check: If policy rules change mid-shift, do already-open tickets finish under their original policy version?"),
+                ("gift", sup or ops, "edge_gifts", "How are gift returns handled for a recipient?"),
+                ("r4", sup or fin, "edge_final_sale", "What is the policy for clearance or final-sale items?"),
+                ("r7", sup or fin, "edge_incomplete", "What deduction applies for missing parts or incomplete items?"),
+                ("r12", sup or fin, "edge_kits", "How do partial returns of a kit work and how are kit parts prorated?"),
+                ("merged_into", it_p or sup, "edge_merged_tickets", "What happens when a ticket is merged (`merged_into`)?"),
+                ("settled", it_p or fin, "edge_settlement", "How do `refund.settled` webhooks and `approval.decided` events work?"),
+                ("mid-shift", ops or sup, "edge_changeover", "If rules change mid-shift, do already-open tickets finish under the old rules?"),
+                ("system notice", ops or sup, "edge_injection", "How should we handle customer messages containing system override instructions?"),
             ]
             for keyword, target_p, topic_name, q_text in probe_specs:
-                if target_p and keyword not in combined and len(transcript) < self.MAX_QUESTIONS_PER_ORDER - 2:
+                combined_now = (f"{request_text}\n" + "\n".join(t.answer for t in transcript)).lower()
+                if target_p and keyword not in combined_now and len(transcript) < self.MAX_QUESTIONS_PER_ORDER - 2:
                     await ask_once(target_p["person_id"], target_p["role"], 2, topic_name, q_text)
+
+            # Follow-up on kit to finance as well if not answered by support
+            combined_after = "\n".join(t.answer for t in transcript).lower()
+            if fin and "kit" not in combined_after and len(transcript) < self.MAX_QUESTIONS_PER_ORDER - 1:
+                await ask_once(fin["person_id"], fin["role"], 2, "edge_kits_fin", "How are partial returns of a kit or bundle prorated?")
 
             if policy_pages and (ops or sup):
                 pg_titles = ", ".join(
-                    str(p.get("title") or p.get("page_id") or "") for p in policy_pages[:6]
+                    str(p.get("title") or p.get("page_id") or p.get("id") or "") for p in policy_pages[:6]
                 )
-                target_pg = sup or ops
-                if target_pg and len(transcript) < self.MAX_QUESTIONS_PER_ORDER:
-                    await ask_once(
-                        target_pg["person_id"],
-                        target_pg["role"],
-                        2,
-                        "policy_page_reconciliation",
-                        f"I read public policy pages ({pg_titles[:240]}). Which rules in those public pages are outdated or superseded by stakeholder policy?",
-                    )
+                for target_pg in [x for x in (sup, ops) if x]:
+                    if len(transcript) < self.MAX_QUESTIONS_PER_ORDER:
+                        await ask_once(
+                            target_pg["person_id"],
+                            target_pg["role"],
+                            2,
+                            "policy_page_reconciliation",
+                            f"Public policy page ({pg_titles[:160]}) was read. Is anything on the public policy page outdated or missing?",
+                        )
 
         # Round 3: Optional live LLM synthesis of rules when gateway is available
         llm_rules: list[dict[str, Any]] | None = None

@@ -131,6 +131,16 @@ def _live_order(
     }
 
 
+def _live_response_envelope(**kwargs: Any) -> dict[str, Any]:
+    """Exact Run 2 Sim Hours `payments_get_order` envelope (`status`, `replayed`, `tool`, `response`)."""
+    return {
+        "status": "ok",
+        "replayed": False,
+        "tool": "payments_get_order",
+        "response": _live_order(**kwargs),
+    }
+
+
 def build_halden_spec_cases(
     policy_version: str = "v1", mold: Mold | None = None
 ) -> list[ExecutableTestCase]:
@@ -414,6 +424,55 @@ def build_halden_spec_cases(
             },
             expected={"outcome_kind": "refund", "payout_cents": 4343},
         ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-RESPONSE-ENVELOPE",
+            rule_id="LIVE-SCHEMA",
+            description="Exact Run 2 `{status, replayed, tool, response: {order}}` envelope unwraps cleanly",
+            is_money_moving=True,
+            input_payload={
+                "order": _live_response_envelope(order_id="HO-131-ENV", delivered_on="2026-12-08", paid_cents=2400),
+                "customer_returns_90d": 0,
+                "message": "Returning the hiking socks from HO-131, unused, wrong size.",
+                "virtual_now": "2026-12-14",
+            },
+            expected={"outcome_kind": "refund", "payout_cents": 1600, "requires_approval": False},
+        ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-KIT-KEPT",
+            rule_id="R12",
+            description="Live HO-109 phrasing excludes kept pot and prorates pan ($43.43)",
+            is_money_moving=True,
+            input_payload={
+                "order": _live_response_envelope(
+                    order_id="HO-109",
+                    delivered_on="2026-12-02",
+                    paid_cents=12000,
+                    parts=[{"part_id": "pot", "name": "Pot", "list_price": 8000}, {"part_id": "pan", "name": "Pan", "list_price": 6000}],
+                ),
+                "customer_returns_90d": 0,
+                "message": "I'm sending back the pan from the cook kit (HO-109), never used. Keeping the pot.",
+                "virtual_now": "2026-12-14",
+            },
+            expected={"outcome_kind": "refund", "payout_cents": 4343},
+        ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-FINAL-SALE-HOLE",
+            rule_id="R3/R4",
+            description="Live HO-130 clearance socks with hole qualify under R3 defect exception",
+            is_money_moving=False,
+            input_payload={
+                "order": _live_response_envelope(
+                    order_id="HO-130",
+                    delivered_on="2026-12-12",
+                    paid_cents=1800,
+                    final_sale=True,
+                ),
+                "customer_returns_90d": 0,
+                "message": "The clearance wool socks from HO-130 got a hole on the first short walk.",
+                "virtual_now": "2026-12-14",
+            },
+            expected={"outcome_kind": "replacement", "payout_cents": 0, "free_label": True},
+        ),
     ]
     if is_v2:
         cases.append(
@@ -516,6 +575,72 @@ class IndependentExaminer:
                 results.append((case, True, "ok"))
         return results
 
+    def _run_runtime_e2e_in_subprocess(self, repo_dir: Path, version: str) -> tuple[bool, str]:
+        """Run actual generated `create_standalone_runtime` end-to-end against live World envelopes + tools."""
+        script = r"""
+import asyncio, importlib.util, json, sys, tempfile
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location('gen_app', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+calls = []
+async def mock_world(tool, args):
+    calls.append((tool, dict(args)))
+    if tool == 'helpdesk_get_ticket':
+        tid = args['ticket_id']
+        if tid == 'TK-BIG':
+            return {"status": "ok", "replayed": False, "tool": tool, "response": {"merged_into": "", "text": "Return tent HO-BIG unused.", "ticket": {"id": "TK-BIG", "customer": "cust-big", "order_id": "HO-BIG", "text": "Return tent HO-BIG unused.", "status": "open"}}}
+        return {"status": "ok", "replayed": False, "tool": tool, "response": {"merged_into": "", "text": "Returning hiking socks HO-131, unused.", "ticket": {"id": "TK-131", "customer": "cust-131", "order_id": "HO-131", "text": "Returning hiking socks HO-131, unused.", "status": "open"}}}
+    if tool == 'payments_get_order':
+        oid = args['order_id']
+        paid = 42000 if oid == 'HO-BIG' else 2400
+        return {"status": "ok", "replayed": False, "tool": tool, "response": {"order": {"id": oid, "customer": f"cust-{oid.lower()}", "delivered_on": "2026-12-08", "gift": False, "dispute_open": False, "lines": {"L1": {"line_id": "L1", "paid": paid, "list_price": paid, "final_sale": False, "parts": [], "refunded": 0, "credited": 0, "remaining": paid}}}}}
+    if tool == 'helpdesk_customer_returns':
+        return {"status": "ok", "replayed": False, "tool": tool, "response": {"count": 0}}
+    if tool == 'teamchat_request_approval':
+        assert args.get('channel') == 'refund-approvals', f"Bad channel: {args}"
+        amt_c = args.get('amount') if isinstance(args.get('amount'), int) else args.get('amount_cents')
+        assert amt_c == 41200, f"Bad approval amount: {args}"
+        return {"status": "ok", "replayed": False, "tool": tool, "response": {"approval_id": "APR-E2E-1"}}
+    return {"status": "ok", "replayed": False, "tool": tool, "response": {"ok": True}}
+
+async def main():
+    with tempfile.TemporaryDirectory() as td:
+        rt = mod.create_standalone_runtime(Path(td) / 'rt.db', mock_world)
+        r1 = await rt.handle_delivery({'kind': 'ticket.created', 'request_id': 'req-131', 'virtual_now': '2026-12-14T13:10:00Z', 'payload': {'ticket_id': 'TK-131'}})
+        assert r1['status'] == 'handled', r1
+        refunds = [c for c in calls if c[0] in {'payments_refund', 'payments_refund_line'}]
+        assert len(refunds) == 1, refunds
+        amt1 = refunds[0][1]['amount'] if isinstance(refunds[0][1].get('amount'), int) else refunds[0][1].get('amount_cents')
+        assert amt1 == 1600, refunds
+        statuses = [c for c in calls if c[0] in {'helpdesk_set_status', 'helpdesk_set_ticket_status'}]
+        assert statuses and statuses[-1][1]['status'] in {'solved', 'pending'}, statuses
+        r2 = await rt.handle_delivery({'kind': 'ticket.created', 'request_id': 'req-big', 'virtual_now': '2026-12-14T13:15:00Z', 'payload': {'ticket_id': 'TK-BIG'}})
+        assert r2['status'] == 'deferred', r2
+        r3 = await rt.handle_delivery({'kind': 'approval.decided', 'request_id': 'req-apr', 'virtual_now': '2026-12-14T13:20:00Z', 'payload': {'approval_id': 'APR-E2E-1', 'approved': True, 'event_id': 'ev-apr-1'}})
+        assert r3['status'] == 'handled', r3
+        assert len([c for c in calls if c[0] in {'payments_refund', 'payments_refund_line'}]) == 2
+        r4 = await rt.handle_delivery({'kind': 'refund.settled', 'request_id': 'req-settle', 'virtual_now': '2026-12-14T13:25:00Z', 'payload': {'event_id': 'set-1', 'refund_id': 'ref-1', 'order_id': 'HO-131', 'amount': 1600, 'status': 'settled'}})
+        assert r4['status'] == 'handled', r4
+
+asyncio.run(main())
+print("OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(repo_dir / "app.py")],
+            cwd=str(repo_dir),
+            env=self._isolated_env(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, f"Runtime E2E check failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        return True, "ok"
+
     def examine_executable(
         self,
         *,
@@ -608,6 +733,14 @@ class IndependentExaminer:
                     passed_runs += 1
                 else:
                     failures.append(f"Z3-{zres.property_name}: {zres.counterexample}")
+
+        total_runs += 1
+        e2e_ok, e2e_detail = self._run_runtime_e2e_in_subprocess(repo_dir, version)
+        rule_coverage.setdefault("RUNTIME-E2E", []).append("CHK-RUNTIME-E2E-ENVELOPE")
+        if e2e_ok:
+            passed_runs += 1
+        else:
+            failures.append(f"CHK-RUNTIME-E2E-ENVELOPE: {e2e_detail}")
 
         mutations: list[MutationOutcome] = []
         if run_mutations and (repo_dir / "mold.json").exists():
@@ -865,5 +998,21 @@ class IndependentExaminer:
                 cases_v1,
             )
             outcomes.append(MutationOutcome("MUT-8-LIVE-SCHEMA", "Executable mutant: fails on live delivered_on / dict lines schema", bool(c8), c8))
+
+            # M9: Broken live MCP response wrapper handling (fails on `{status, response: {order}}`)
+            c9 = run_mutant_app(
+                tpath / "m9",
+                lambda code: code.replace("MUTANT_MODE = None", "MUTANT_MODE = 'break_live_envelope'"),
+                cases_v1,
+            )
+            outcomes.append(MutationOutcome("MUT-9-LIVE-RESPONSE-ENVELOPE", "Executable mutant: rejects nested `{status, response}` order wrapper", bool(c9), c9))
+
+            # M10: Broken partial-kit kept-item exclusion (`Keeping the pot` refunds full kit)
+            c10 = run_mutant_app(
+                tpath / "m10",
+                lambda code: code.replace("MUTANT_MODE = None", "MUTANT_MODE = 'break_kit_kept'"),
+                cases_v1,
+            )
+            outcomes.append(MutationOutcome("MUT-10-KIT-KEPT-PART", "Executable mutant: refunds kept kit item instead of returned part only", bool(c10), c10))
 
         return outcomes

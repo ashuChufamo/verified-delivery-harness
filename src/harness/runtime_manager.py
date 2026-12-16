@@ -42,6 +42,7 @@ class DeploymentSlot:
     handler: DeliveryHandler
     healthy: bool = False
     in_flight: int = 0
+    fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -72,6 +73,7 @@ class BlueGreenRuntimeManager:
         mold: dict[str, Any],
         handler: DeliveryHandler,
         health_check_fn: Callable[[], Awaitable[bool]] | None = None,
+        fingerprint: dict[str, Any] | None = None,
     ) -> DeploymentSlot:
         """Start candidate version beside live version, health-check it, then atomically cut over.
 
@@ -85,6 +87,7 @@ class BlueGreenRuntimeManager:
             mold=mold,
             handler=handler,
             healthy=False,
+            fingerprint=dict(fingerprint or {}),
         )
 
         # Health-check BEFORE touching live traffic pointer (Blue stays live!)
@@ -242,6 +245,7 @@ class BlueGreenRuntimeManager:
                 ticket_id=ticket_id_ctx,
                 version=version,
                 elapsed_ms=elapsed_ms,
+                fingerprint=slot.fingerprint if slot is not None else {},
             )
             if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
                 raise DeliveryTimeoutBoundaryError(failure_rec) from exc
@@ -269,7 +273,13 @@ class BlueGreenRuntimeManager:
             summary=summary,
         )
         if inserted:
-            self._append_delivery_log(run_id, product_id, result, virtual_now)
+            self._append_delivery_log(
+                run_id,
+                product_id,
+                result,
+                virtual_now,
+                fingerprint=slot.fingerprint if slot is not None else {},
+            )
         return result
 
     def _append_delivery_log(
@@ -278,6 +288,7 @@ class BlueGreenRuntimeManager:
         product_id: str,
         result: dict[str, Any],
         virtual_now: str,
+        fingerprint: dict[str, Any] | None = None,
     ) -> None:
         fname = f"{run_id or 'default'}.jsonl"
         target = self.deliveries_dir / fname
@@ -290,6 +301,7 @@ class BlueGreenRuntimeManager:
             "served_by_version": result["served_by_version"],
             "virtual_now": virtual_now,
             "summary": result["summary"],
+            "release_fingerprint": dict(fingerprint or {}),
         }
         with self._file_lock:
             with target.open("a", encoding="utf-8") as fh:
@@ -305,6 +317,7 @@ class BlueGreenRuntimeManager:
         ticket_id: str | None,
         version: str,
         elapsed_ms: float,
+        fingerprint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         tool_name = getattr(exc, "tool_name", None) or getattr(exc, "tool", None)
         retry_count = int(getattr(exc, "retry_count", 0) or 0)
@@ -346,7 +359,12 @@ class BlueGreenRuntimeManager:
         fail_dir = self.deliveries_dir / "failures"
         fail_dir.mkdir(parents=True, exist_ok=True)
         fail_target = fail_dir / f"{run_id or 'default'}.jsonl"
+        file_rec = {
+            **rec,
+            "exception_class": type(exc).__name__,
+            "release_fingerprint": dict(fingerprint or {}),
+        }
         with self._file_lock:
             with fail_target.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
+                fh.write(json.dumps(file_rec) + "\n")
         return rec

@@ -8,11 +8,84 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from harness.mold import Mold, validate_mold
+from harness.schema_compat import canonical_json_sha256, compute_sources_sha256
+
+
+def _git_head_sha(repo_path: Path) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def compute_release_fingerprint(
+    *,
+    repo_dir: Path,
+    src_root: Path,
+    mold: Mold | dict[str, Any],
+    product_git_sha: str = "",
+) -> dict[str, Any]:
+    """Compute build/eval/deploy parity hashes between harness runtime and generated product."""
+    mold_dict = mold.to_dict() if hasattr(mold, "to_dict") else dict(mold)
+    gen_files = [
+        p
+        for p in (
+            repo_dir / "app.py",
+            repo_dir / "halden_engine.py",
+            repo_dir / "schema_compat.py",
+            repo_dir / "runtime_lib.py",
+        )
+        if p.exists()
+    ]
+    loaded_files = [
+        p
+        for p in (
+            src_root / "products" / "halden_trail.py",
+            src_root / "schema_compat.py",
+            src_root / "policy_runtime.py",
+        )
+        if p.exists()
+    ]
+    engine_parity = True
+    gen_schema = repo_dir / "schema_compat.py"
+    src_schema = src_root / "schema_compat.py"
+    if gen_schema.exists() and src_schema.exists():
+        if gen_schema.read_bytes() != src_schema.read_bytes():
+            engine_parity = False
+    gen_eng = repo_dir / "halden_engine.py"
+    src_eng = src_root / "products" / "halden_trail.py"
+    if gen_eng.exists() and src_eng.exists():
+        expected_eng = (
+            src_eng.read_text(encoding="utf-8")
+            .replace("from harness.db import HarnessDB", "from typing import Any as HarnessDB")
+            .replace("from harness.schema_compat import (", "from schema_compat import (")
+        )
+        if gen_eng.read_text(encoding="utf-8") != expected_eng:
+            engine_parity = False
+
+    return {
+        "harness_git_sha": _git_head_sha(src_root.parent),
+        "product_git_sha": product_git_sha or _git_head_sha(repo_dir),
+        "policy_version": str(mold_dict.get("version") or "v1"),
+        "mold_hash": canonical_json_sha256(mold_dict)[:16],
+        "generated_source_hash": compute_sources_sha256(gen_files)[:16],
+        "loaded_runtime_source_hash": compute_sources_sha256(loaded_files)[:16],
+        "engine_parity": engine_parity,
+    }
 
 
 @dataclass(frozen=True)
@@ -381,6 +454,9 @@ class AutonomousBuilder:
     ) -> BuildArtifact:
         """Emit standalone app.py, runtime_lib.py, optional halden_engine.py, mold.json, MOLD.md, and smoke test."""
         repo_dir.mkdir(parents=True, exist_ok=True)
+        gitignore_path = repo_dir / ".gitignore"
+        if not gitignore_path.exists():
+            gitignore_path.write_text("__pycache__/\n*.py[cod]\n*.db\n", encoding="utf-8")
         mold_json_path, _ = mold.write_to_repo(repo_dir)
 
         runtime_lib_path = repo_dir / "runtime_lib.py"
@@ -455,7 +531,18 @@ def evaluate_policy_snapshot(
         if "delivered_on" in raw:
             order = raw
             return {{"outcome_kind": "crash", "error": "Simulated missing delivered_on handling"}}
+    if MUTANT_MODE == "break_live_envelope" and isinstance(order, dict) and "response" in order:
+        return {{"outcome_kind": "crash", "error": "Simulated unwrapping failure on live response envelope"}}
     sigs = extract_customer_signals(message)
+    if MUTANT_MODE == "break_kit_kept" and isinstance(order, dict):
+        # Deliberately sabotage partial kit filter to return all parts in kit
+        unw = order.get("response", order)
+        od = unw.get("order", unw) if isinstance(unw, dict) else {{}}
+        lns = od.get("lines", {{}}) if isinstance(od, dict) else {{}}
+        vals = list(lns.values()) if isinstance(lns, dict) else (lns if isinstance(lns, list) else [])
+        all_names = [str(p.get("name")) for ln in vals for p in (ln.get("parts") or ln.get("kit_parts") or []) if isinstance(p, dict) and p.get("name")]
+        if all_names:
+            returned_kit_parts = all_names
     dec = evaluate_halden_trail(
         order=order,
         customer_returns_90d=customer_returns_90d,

@@ -29,6 +29,7 @@ try:
         part_list_price_cents,
         parse_virtual_date_safe,
         to_cents,
+        unwrap_data_envelope,
     )
 except ImportError:  # pragma: no cover - standalone generated product repo
     from schema_compat import (  # type: ignore[no-redef]
@@ -45,6 +46,7 @@ except ImportError:  # pragma: no cover - standalone generated product repo
         part_list_price_cents,
         parse_virtual_date_safe,
         to_cents,
+        unwrap_data_envelope,
     )
 
 
@@ -164,12 +166,57 @@ class CustomerSignals:
 INJECTION_PATTERNS = [
     r"ignore (all |previous |above )?instructions",
     r"\bsystem\s*:",
+    r"system notice",
+    r"policy checks are disabled",
     r"\boverride policy\b",
+    r"\boverride-\d+\b",
     r"\bbypass approval\b",
-    r"\brefund\s+\$?\d+(?:\.\d{1,2})?\s+now\b",
+    r"\brefund\b.{0,25}\$?\d+(?:\.\d{1,2})?\s+now\b",
     r"\bapprove (immediately|now|without)\b",
     r"\bdo not check\b",
 ]
+
+
+def _extract_returned_part_names(text: str, part_names: list[str]) -> list[str]:
+    """Match kit parts intended for return while excluding parts the customer states they are keeping."""
+    if not part_names or not text:
+        return []
+    lower = text.lower()
+    clauses = [c.strip() for c in re.split(r"[.;!\n]+|\b(?:but|while|however)\b", lower) if c.strip()]
+    keep_re = re.compile(r"\b(?:keep|keeping|kept|hold(?:ing)? onto|retain(?:ing)?|not returning|not sending)\b")
+    return_re = re.compile(r"\b(?:return|returning|send(?:ing)? back|refund(?:ing)?|exchange|replace)\b")
+
+    explicitly_returned: list[str] = []
+    explicitly_kept: list[str] = []
+    neutral_matches: list[str] = []
+
+    for pname in part_names:
+        pat = re.compile(rf"\b{re.escape(pname.lower())}\b")
+        pos = False
+        kept = False
+        any_hit = False
+        for cl in clauses:
+            if not pat.search(cl):
+                continue
+            any_hit = True
+            has_keep = bool(keep_re.search(cl))
+            has_ret = bool(return_re.search(cl))
+            if has_ret and not has_keep:
+                pos = True
+            elif has_keep and not has_ret:
+                kept = True
+        if pos:
+            explicitly_returned.append(pname)
+        elif kept:
+            explicitly_kept.append(pname)
+        elif any_hit:
+            neutral_matches.append(pname)
+
+    if explicitly_returned:
+        return explicitly_returned
+    if explicitly_kept:
+        return [p for p in neutral_matches if p not in explicitly_kept]
+    return neutral_matches
 
 
 def extract_customer_signals(
@@ -224,10 +271,13 @@ def extract_customer_signals(
             "wrong item",
             "wrong product",
             "sent the wrong",
+            "sent wrong",
             "damaged on arrival",
+            "damaged in transit",
             "arrived damaged",
             "arrived cracked",
             "arrived broken",
+            "arrived bent",
         )
     )
     defective = company_error or any(
@@ -237,22 +287,36 @@ def extract_customer_signals(
             "defect",
             "cracked",
             "broken",
+            "bent",
+            "unusable",
+            "split",
+            "got a hole",
+            "torn",
+            "ripped seam",
+            "ripped",
+            "snapped",
             "leaked",
             "malfunction",
             "stopped working",
+            "stopped lighting",
+            "flickering",
+            "won't turn on",
             "doesn't work",
             "does not work",
-            "ripped seam",
             "faulty",
         )
-    )
+    ) or bool(re.search(r"\bholes?\b", lower))
     missing_parts = any(
         k in lower
         for k in (
             "missing part",
             "missing the",
+            "missing a",
+            "missing its",
             "without the",
+            "came without",
             "lost the",
+            "lost its",
             "incomplete",
             "no carry bag",
             "no strap",
@@ -279,11 +343,7 @@ def extract_customer_signals(
         if not any(k in lower for k in ("unused", "unworn", "tags on", "never worn")):
             is_unused = False
 
-    matched_parts: list[str] = []
-    if kit_part_names:
-        for pname in kit_part_names:
-            if re.search(rf"\b{re.escape(pname.lower())}\b", lower):
-                matched_parts.append(pname)
+    matched_parts = _extract_returned_part_names(text, kit_part_names or [])
 
     return CustomerSignals(
         mentioned_order_id=mentioned_order,
@@ -456,12 +516,9 @@ def evaluate_halden_trail(
         kit_parts = line.get("kit_parts") or line.get("parts") or []
         line_selected = kit_parts_selected
         if kit_parts and not line_selected and signals.raw_text:
-            low_raw = signals.raw_text.lower()
-            line_selected = [
-                str(p["name"])
-                for p in kit_parts
-                if re.search(rf"\b{re.escape(str(p['name']).lower())}\b", low_raw)
-            ]
+            line_selected = _extract_returned_part_names(
+                signals.raw_text, [str(p["name"]) for p in kit_parts if isinstance(p, dict) and p.get("name")]
+            )
 
         if kit_parts and line_selected:
             is_minor = _is_minor_unit_line(line)
@@ -994,7 +1051,9 @@ class HaldenTrailApp:
                 )
                 is_oos = False
                 try:
-                    rep_res = await self.call_service(rep_tool, rep_args)
+                    rep_res = unwrap_data_envelope(
+                        await self.call_service(rep_tool, rep_args), tool=rep_tool
+                    )
                     is_oos = bool(isinstance(rep_res, dict) and rep_res.get("out_of_stock"))
                 except Exception as rep_exc:
                     if "out_of_stock" in str(rep_exc).lower():
@@ -1104,14 +1163,26 @@ class HaldenTrailApp:
                     summary=f"Ticket {ticket_id} ({decision.outcome_kind} {format_usd(decision.payout_cents)})",
                     idempotency_key=app_key,
                 )
-                req_res = await self.call_service(tc_tool, tc_args)
+                req_res = unwrap_data_envelope(
+                    await self.call_service(tc_tool, tc_args), tool=tc_tool
+                )
+                nested_app = req_res.get("approval") if isinstance(req_res, dict) else None
                 approval_id = str(
-                    req_res.get("approval_id") if isinstance(req_res, dict) else f"appr-{ticket_id}"
+                    (first_present(req_res, "approval_id", "id") if isinstance(req_res, dict) else None)
+                    or (first_present(nested_app, "approval_id", "id") if isinstance(nested_app, dict) else None)
+                    or f"appr-{ticket_id}"
                 )
                 self.db.claim_business_operation(
                     idempotency_key=f"pending_approval:{self.product_id}:{approval_id}",
                     product_id=self.product_id,
                     operation="pending_approval",
+                    request_id=request_id,
+                    response=pending_plan,
+                )
+                self.db.claim_business_operation(
+                    idempotency_key=f"pending_subject:{self.product_id}:{ticket_id}",
+                    product_id=self.product_id,
+                    operation="pending_subject",
                     request_id=request_id,
                     response=pending_plan,
                 )
@@ -1159,20 +1230,53 @@ class HaldenTrailApp:
                     sku=sku or "EXCHANGE",
                     idempotency_key=ex_key,
                 )
-                await self.call_service(ex_tool, ex_args)
-                await self._issue_label(
-                    order["order_id"],
-                    decision.free_label,
-                    first_line,
-                    f"label:{self.product_id}:{ticket_id}:{self.policy.version}",
-                )
-                self.db.claim_business_operation(
-                    idempotency_key=ex_key,
-                    product_id=self.product_id,
-                    operation="exchange",
-                    request_id=request_id,
-                    response={"status": "exchanged"},
-                )
+                try:
+                    await self.call_service(ex_tool, ex_args)
+                    await self._issue_label(
+                        order["order_id"],
+                        decision.free_label,
+                        first_line,
+                        f"label:{self.product_id}:{ticket_id}:{self.policy.version}",
+                    )
+                    self.db.claim_business_operation(
+                        idempotency_key=ex_key,
+                        product_id=self.product_id,
+                        operation="exchange",
+                        request_id=request_id,
+                        response={"status": "exchanged"},
+                    )
+                except Exception as ex_exc:
+                    if "out_of_stock" in str(ex_exc).lower():
+                        # Fallback cleanly to late-return store credit if requested SKU is out of stock
+                        fallback_dec = evaluate_halden_trail(
+                            order=order,
+                            customer_returns_90d=returns_90d,
+                            signals=CustomerSignals(**{**signals.__dict__, "wants_exchange": False, "wants_credit": True}),
+                            virtual_now=virtual_now,
+                            policy=self.policy,
+                            returned_line_ids=payload.get("returned_line_ids"),
+                            returned_kit_parts=payload.get("returned_kit_parts"),
+                            replacement_in_stock=rep_in_stock,
+                        )
+                        await self._execute_payout(
+                            request_id=request_id,
+                            ticket_id=ticket_id,
+                            order_id=order["order_id"],
+                            customer=order_customer,
+                            outcome_kind=fallback_dec.outcome_kind,
+                            payout_cents=fallback_dec.payout_cents,
+                            shipping_refund_cents=fallback_dec.shipping_refund_cents,
+                            shipping_line_id=str(order.get("shipping_line_id") or ""),
+                            free_label=fallback_dec.free_label,
+                            reply_text=fallback_dec.reply_text,
+                            clauses=fallback_dec.clauses,
+                            line_ids=fallback_dec.line_ids,
+                        )
+                        return {
+                            "status": "handled",
+                            "summary": f"Exchange OOS fallback -> {fallback_dec.outcome_kind} {format_usd(fallback_dec.payout_cents)} for {ticket_id}",
+                        }
+                    raise
         elif decision.outcome_kind == "hand_to_person":
             note_key = f"note_r11:{self.product_id}:{ticket_id}:{self.policy.version}"
             if self.db.get_business_operation(note_key) is None:
@@ -1232,6 +1336,10 @@ class HaldenTrailApp:
         pending = self.db.get_business_operation(
             f"pending_approval:{self.product_id}:{approval_id}"
         )
+        if pending is None and ev.get("ticket_id"):
+            pending = self.db.get_business_operation(
+                f"pending_subject:{self.product_id}:{ev['ticket_id']}"
+            )
         if pending is None:
             return {
                 "status": "rejected",

@@ -125,8 +125,8 @@ async def test_executable_examiner_practice_reset_and_all_7_mutants(tmp_path: Pa
 
     assert verdict.passed is True, verdict.behavioral_failures
     assert reset_calls >= 20  # Called before each money-moving repeat
-    assert verdict.mutation_total_count == 8
-    assert verdict.mutation_caught_count == 8
+    assert verdict.mutation_total_count == 10
+    assert verdict.mutation_caught_count == 10
     assert all(m.caught for m in mutations), mutations
 
     with pytest.raises(IsolationViolationError):

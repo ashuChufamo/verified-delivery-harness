@@ -424,6 +424,44 @@ class WorldClient:
         return "\n".join(parts) if parts else json.dumps(result)
 
     @classmethod
+    def _check_error_envelope(
+        cls, obj: Any, *, tool_name: str = "", retry_count: int = 0
+    ) -> None:
+        if not isinstance(obj, dict):
+            return
+        status_val = obj.get("status")
+        err_val = obj.get("error")
+        resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else None
+        resp_err = resp_obj.get("error") if resp_obj else None
+        resp_status = resp_obj.get("status") if resp_obj else None
+        has_error_envelope = (
+            obj.get("ok") is False
+            or (err_val is not None and err_val != "")
+            or status_val in {429, 502, 503, 504, "unavailable", "error"}
+            or (resp_err is not None and resp_err != "")
+            or resp_status in {429, 502, 503, 504, "unavailable", "error"}
+        )
+        if has_error_envelope:
+            err_txt = json.dumps(obj)
+            eff_status = (
+                status_val
+                if status_val in {429, 502, 503, 504, "unavailable", "error"}
+                else resp_status
+            )
+            if cls._is_transient_message(err_txt, eff_status):
+                raise WorldClientError(
+                    f"Transient tool envelope error from {tool_name}: {err_txt}",
+                    tool_name=tool_name,
+                    retry_count=retry_count,
+                    retryable=True,
+                )
+            raise NonRetryableWorldError(
+                f"Tool {tool_name} returned error: {err_txt}",
+                tool_name=tool_name,
+                retry_count=retry_count,
+            )
+
+    @classmethod
     def _unwrap_result(
         cls, result: Any, *, tool_name: str = "", retry_count: int = 0
     ) -> Any:
@@ -452,32 +490,28 @@ class WorldClient:
                     retryable=True,
                 )
 
-        if isinstance(unwrapped, dict):
-            status_val = unwrapped.get("status")
-            err_val = unwrapped.get("error")
-            has_error_envelope = (
-                unwrapped.get("ok") is False
-                or (err_val is not None and err_val != "")
-                or status_val in {429, 502, 503, 504, "unavailable", "error"}
-            )
-            if has_error_envelope:
-                err_txt = json.dumps(unwrapped)
-                if cls._is_transient_message(err_txt, status_val):
-                    raise WorldClientError(
-                        f"Transient tool envelope error from {tool_name}: {err_txt}",
-                        tool_name=tool_name,
-                        retry_count=retry_count,
-                        retryable=True,
-                    )
-                raise NonRetryableWorldError(
-                    f"Tool {tool_name} returned error: {err_txt}",
-                    tool_name=tool_name,
-                    retry_count=retry_count,
-                )
-            if "data" in unwrapped and unwrapped.get("data") is not None and (
-                "ok" in unwrapped or "error" in unwrapped or "grade" in unwrapped
+        for _ in range(5):
+            if not isinstance(unwrapped, dict):
+                break
+            cls._check_error_envelope(unwrapped, tool_name=tool_name, retry_count=retry_count)
+            if (
+                "data" in unwrapped
+                and unwrapped.get("data") is not None
+                and ("ok" in unwrapped or "error" in unwrapped or "grade" in unwrapped)
             ):
-                return unwrapped["data"]
+                unwrapped = unwrapped["data"]
+                continue
+            if (
+                "response" in unwrapped
+                and unwrapped.get("response") is not None
+                and ("status" in unwrapped or "tool" in unwrapped or "replayed" in unwrapped)
+            ):
+                unwrapped = unwrapped["response"]
+                continue
+            break
+
+        if isinstance(unwrapped, dict):
+            cls._check_error_envelope(unwrapped, tool_name=tool_name, retry_count=retry_count)
         return unwrapped
 
     async def world_brief(self) -> Any:

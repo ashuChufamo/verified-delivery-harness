@@ -359,10 +359,14 @@ async def test_examiner_detects_live_schema_bug_and_blocks_mutant(tmp_path: Path
         run_mutations=True,
     )
     assert verdict.passed is True
-    assert verdict.mutation_total_count == 8
-    assert verdict.mutation_caught_count == 8
+    assert verdict.mutation_total_count == 10
+    assert verdict.mutation_caught_count == 10
     m8 = [m for m in mutations if m.mutation_id == "MUT-8-LIVE-SCHEMA"][0]
+    m9 = [m for m in mutations if m.mutation_id == "MUT-9-LIVE-RESPONSE-ENVELOPE"][0]
+    m10 = [m for m in mutations if m.mutation_id == "MUT-10-KIT-KEPT-PART"][0]
     assert m8.caught is True
+    assert m9.caught is True
+    assert m10.caught is True
 
     # Also verify exact HO-131 evaluation produces $16.00 refund ($24.00 - $8.00 label)
     dec = evaluate_halden_trail(
