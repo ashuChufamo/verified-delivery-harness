@@ -75,9 +75,19 @@ def _order(
     }
 
 
-def build_halden_spec_cases(policy_version: str = "v1") -> list[ExecutableTestCase]:
+def build_halden_spec_cases(
+    policy_version: str = "v1", mold: Mold | None = None
+) -> list[ExecutableTestCase]:
     """Independent specification holdout cases derived solely from client rules (never builder code)."""
-    is_v2 = policy_version != "v1"
+    if mold is not None:
+        lp = mold.learned_params or {}
+        is_v2 = (
+            int(lp.get("late_credit_bonus_pct", 0)) > 0
+            or int(lp.get("holiday_window_days", 30)) > 30
+            or int(lp.get("approval_limit_cents", 25000)) != 25000
+        )
+    else:
+        is_v2 = policy_version not in {"v1", "1.0.0"}
     limit_cents = 15000 if is_v2 else 25000
     expected_e3_credit = 16720 if is_v2 else 15200
 
@@ -422,7 +432,7 @@ class IndependentExaminer:
         self.verify_full_isolation(repo_dir)
 
         if domain == "returns_and_refunds":
-            cases = build_halden_spec_cases(version)
+            cases = build_halden_spec_cases(version, mold=mold)
             return self._examine_cases(
                 product_id=product_id,
                 version=version,

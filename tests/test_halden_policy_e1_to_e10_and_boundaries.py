@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from harness.auth import compute_signature
+from harness.auth import compute_signature, compute_standard_webhook_signature
 from harness.config import HarnessConfig
 from harness.db import HarnessDB
 from harness.products.halden_trail import (
@@ -666,3 +666,314 @@ def test_restart_while_approval_pending_and_failed_deployment_rollback(tmp_path:
             time.sleep(0.05)
         assert st2 is not None and st2["state"] == "failed"
         assert app2.state.runtime_manager.get_active_version("halden-trail") == "v1"
+
+
+def test_duplicate_replacement_new_request_id_and_approval_without_ticket_id(tmp_path: Path):
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class RecordingWorld:
+        async def call(self, tool: str, args: dict[str, Any]) -> Any:
+            calls.append((tool, dict(args)))
+            if tool == "helpdesk_get_ticket":
+                if args["ticket_id"] == "T-REP":
+                    return {"ticket": {"ticket_id": "T-REP", "customer_email": "rep@example.com", "message": "Arrived cracked!"}}
+                return {"ticket_id": "T-APP", "order_id": "ORD-APP", "customer_email": "app@example.com", "message": "Unused tent returning."}
+            if tool == "payments_find_orders":
+                return {"orders": [{"order": {"order_id": "ORD-REP", "customer_email": "rep@example.com", "delivered_at": "2026-12-10", "shipping_cents": 695, "items": [{"line_id": "L1", "price_paid_cents": 4500}]}}]}
+            if tool == "payments_get_order":
+                return _order(order_id="ORD-APP", email="app@example.com", delivery_date="2026-11-28", paid_cents=42000)
+            if tool == "helpdesk_customer_returns":
+                return {"count": 0}
+            if tool == "payments_replacement":
+                return {"ok": True, "out_of_stock": False}
+            if tool == "teamchat_request_approval":
+                return {"approval_id": "APPR-NO-TICKET"}
+            return {"ok": True}
+
+    svc = RecordingWorld()
+    cfg = HarnessConfig(
+        repo_root=tmp_path,
+        host="127.0.0.1",
+        port=8000,
+        registration_secret="s",
+        signature_max_age_seconds=300,
+        allow_unsigned_local=False,
+        harness_name="verified-delivery-harness",
+        harness_version="0.1.0",
+        harness_repo_url="https://example.invalid/repo",
+        workdir=tmp_path / "workdir",
+        examiner_dir=tmp_path / "examiner_vault",
+        db_path=tmp_path / "workdir" / "harness.db",
+        ledger_dir=tmp_path / "ledger",
+        conversations_dir=tmp_path / "conversations",
+        deliveries_dir=tmp_path / "deliveries",
+        git_remote="",
+        model_openai_base_url="",
+        model_anthropic_base_url="",
+        model_api_key="",
+        budget_usd=5.0,
+        github_token="",
+        github_owner="",
+        git_author_name="bot",
+        git_author_email="bot@example.invalid",
+        default_deliver_timeout_seconds=10.0,
+    )
+    app = create_app(cfg, service_caller_factory=lambda _ord: svc.call)
+    with TestClient(app) as client:
+        _mcp_call(
+            client,
+            "s",
+            "submit_order",
+            {
+                "order_id": "ord-1",
+                "run_id": "run-dup",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Returns desk",
+                "world": {},
+                "virtual_now": "2026-12-14T09:00:00Z",
+            },
+        )
+        for _ in range(50):
+            if _mcp_call(client, "s", "order_status", {"order_id": "ord-1"})["state"] in {"live", "failed"}:
+                break
+            time.sleep(0.05)
+
+        # Duplicate replacement under two distinct request_ids must reply & replace only once
+        r1 = _mcp_call(
+            client,
+            "s",
+            "deliver",
+            {
+                "product_id": "halden-trail",
+                "request_id": "req-rep-1",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T09:05:00Z",
+                "payload": {"ticket_id": "T-REP"},
+            },
+        )
+        r2 = _mcp_call(
+            client,
+            "s",
+            "deliver",
+            {
+                "product_id": "halden-trail",
+                "request_id": "req-rep-2",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T09:06:00Z",
+                "payload": {"ticket_id": "T-REP"},
+            },
+        )
+        assert r1["status"] == "handled" and r2["status"] == "handled"
+        assert sum(1 for name, _ in calls if name == "payments_replacement") == 1
+        assert sum(1 for name, _ in calls if name == "helpdesk_reply") == 1
+
+        # Open T-APP on v1, deploy v2, then send approval.decided WITHOUT ticket_id
+        d_app = _mcp_call(
+            client,
+            "s",
+            "deliver",
+            {
+                "product_id": "halden-trail",
+                "request_id": "req-app-1",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T09:10:00Z",
+                "payload": {"ticket_id": "T-APP"},
+            },
+        )
+        assert d_app["status"] == "deferred" and d_app["served_by_version"] == "v1"
+
+        _mcp_call(
+            client,
+            "s",
+            "submit_order",
+            {
+                "order_id": "ord-2",
+                "run_id": "run-dup",
+                "kind": "change",
+                "product_id": "halden-trail",
+                "client_name": "Halden Trail",
+                "request_text": "Holiday: 45 days Nov 15 to Dec 31, 10% bonus, approval limit drops to $150.",
+                "world": {},
+                "virtual_now": "2026-12-14T11:00:00Z",
+            },
+        )
+        for _ in range(50):
+            if _mcp_call(client, "s", "order_status", {"order_id": "ord-2"})["state"] in {"live", "failed"}:
+                break
+            time.sleep(0.05)
+
+        d_dec = _mcp_call(
+            client,
+            "s",
+            "deliver",
+            {
+                "product_id": "halden-trail",
+                "request_id": "req-app-dec",
+                "kind": "approval.decided",
+                "virtual_now": "2026-12-14T11:05:00Z",
+                "payload": {"approval_id": "APPR-NO-TICKET", "event_id": "evt-no-tick", "approved": True},
+            },
+        )
+        assert d_dec["status"] == "handled"
+        assert d_dec["served_by_version"] == "v1"
+        assert sum(1 for name, _ in calls if name == "payments_refund") == 1
+
+
+def test_live_simhours_schemas_standard_webhooks_and_hooks(tmp_path: Path):
+    """Verify exact live Sim Hours Halden schemas: top-level text, cents lines, *_line tools, Standard Webhooks, /hooks."""
+    reg_secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    world_wh_secret = "whsec_c2VjcmV0X3dvcmxkX2tleV8xMjM0NTY="
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class LiveSchemaWorld:
+        async def call(self, tool: str, args: dict[str, Any]) -> Any:
+            calls.append((tool, dict(args)))
+            if tool == "helpdesk_get_ticket":
+                if args["ticket_id"] == "T-E4":
+                    return {"text": "Headlamp arrived cracked, prefer a refund.", "ticket": {"ticket_id": "T-E4", "text": "", "customer": "c-1"}}
+                return {"text": "Unused tent returning.", "ticket": {"ticket_id": "T-E2", "text": "", "order_id": "ORD-E2", "customer": "c-2"}}
+            if tool == "payments_find_orders":
+                assert "query" in args
+                return {"orders": [{"order_id": "ORD-E4", "customer": "c-1", "delivery_date": "2026-12-10", "lines": [{"id": "L-ITEM", "paid": 4500, "remaining": 4500}, {"id": "L-SHIP", "kind": "shipping", "paid": 695, "remaining": 695}]}]}
+            if tool == "payments_get_order":
+                return {"order_id": "ORD-E2", "customer": "c-2", "delivery_date": "2026-11-28", "lines": [{"id": "L-TENT", "paid": 42000, "remaining": 42000}]}
+            if tool == "helpdesk_customer_returns":
+                assert "customer" in args and "virtual_now" not in args
+                return {"count": 0}
+            if tool == "teamchat_request_approval":
+                assert args["channel"] == "refund-approvals"
+                assert args["amount"] == 41200
+                return {"approval_id": "APPR-LIVE-1"}
+            return {"ok": True}
+
+    svc = LiveSchemaWorld()
+    cfg = HarnessConfig(
+        repo_root=tmp_path,
+        host="127.0.0.1",
+        port=8000,
+        registration_secret=reg_secret,
+        signature_max_age_seconds=300,
+        allow_unsigned_local=False,
+        harness_name="verified-delivery-harness",
+        harness_version="0.1.0",
+        harness_repo_url="https://example.invalid/repo",
+        workdir=tmp_path / "workdir",
+        examiner_dir=tmp_path / "examiner_vault",
+        db_path=tmp_path / "workdir" / "harness.db",
+        ledger_dir=tmp_path / "ledger",
+        conversations_dir=tmp_path / "conversations",
+        deliveries_dir=tmp_path / "deliveries",
+        git_remote="",
+        model_openai_base_url="",
+        model_anthropic_base_url="",
+        model_api_key="",
+        budget_usd=5.0,
+        github_token="",
+        github_owner="",
+        git_author_name="bot",
+        git_author_email="bot@example.invalid",
+        default_deliver_timeout_seconds=10.0,
+    )
+    app = create_app(cfg, service_caller_factory=lambda _ord: svc.call)
+
+    def _std_call(client: TestClient, tool_name: str, arguments: dict[str, Any], wh_id: str, ts_offset: int = 0):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}
+        raw = json.dumps(payload).encode("utf-8")
+        ts = int(time.time()) + ts_offset
+        sig = compute_standard_webhook_signature(reg_secret, wh_id, ts, raw)
+        return client.post(
+            "/mcp",
+            content=raw,
+            headers={
+                "webhook-id": wh_id,
+                "webhook-timestamp": str(ts),
+                "webhook-signature": sig,
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+
+    with TestClient(app) as client:
+        sub_r = _std_call(
+            client,
+            "submit_order",
+            {
+                "order_id": "ord-live-1",
+                "run_id": "run-live-1",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Handle returns and refunds",
+                "world": {"webhook_secret": world_wh_secret},
+                "virtual_now": "2026-12-14T10:00:00Z",
+            },
+            wh_id="wh-sub-1",
+        )
+        assert sub_r.status_code == 200
+        for _ in range(50):
+            st = json.loads(_std_call(client, "order_status", {"order_id": "ord-live-1"}, wh_id=f"wh-st-{time.time_ns()}").json()["result"]["content"][0]["text"])
+            if st["state"] in {"live", "failed"}:
+                break
+            time.sleep(0.05)
+        assert st["state"] == "live" and isinstance(st["release"], str)
+
+        # Inject live Halden tools/list schemas onto the deployed handler
+        live_schemas = [
+            {"name": "helpdesk_reply", "inputSchema": {"properties": {"text": {}, "ticket_id": {}, "idempotency_key": {}}}},
+            {"name": "helpdesk_set_ticket_status", "inputSchema": {"properties": {"status": {}, "ticket_id": {}, "idempotency_key": {}}}},
+            {"name": "helpdesk_customer_returns", "inputSchema": {"properties": {"days": {}, "customer": {}}, "additionalProperties": False}},
+            {"name": "payments_find_orders", "inputSchema": {"properties": {"query": {}}, "additionalProperties": False}},
+            {"name": "payments_refund_line", "inputSchema": {"properties": {"amount": {}, "reason": {}, "line_id": {}, "order_id": {}, "idempotency_key": {}}}},
+            {"name": "payments_label", "inputSchema": {"properties": {"free": {}, "line_id": {}, "order_id": {}, "idempotency_key": {}}}},
+            {"name": "teamchat_request_approval", "inputSchema": {"properties": {"amount": {}, "reason": {}, "channel": {}, "subject": {}, "idempotency_key": {}}}},
+        ]
+        slot = app.state.runtime_manager._products["halden-trail"].slots["v1"]
+        slot.handler.__self__._halden_delegate._tool_schemas = {s["name"]: s["inputSchema"] for s in live_schemas}
+
+        # 1. Deliver E4 (splits item $45 and shipping $6.95 across L-ITEM and L-SHIP) + retry SAME webhook-id with NEW timestamp & signature
+        r1 = _std_call(
+            client,
+            "deliver",
+            {"product_id": "halden-trail", "request_id": "req-e4", "kind": "ticket.created", "virtual_now": "2026-12-11", "payload": {"ticket_id": "T-E4"}},
+            wh_id="wh-deliv-e4",
+            ts_offset=-5,
+        )
+        r2 = _std_call(
+            client,
+            "deliver",
+            {"product_id": "halden-trail", "request_id": "req-e4-retry-diff-req", "kind": "ticket.created", "virtual_now": "2026-12-11", "payload": {"ticket_id": "T-E4"}},
+            wh_id="wh-deliv-e4",
+            ts_offset=0,
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.text == r2.text
+        refund_calls = [c for c in calls if c[0] == "payments_refund_line"]
+        assert [(c[1]["line_id"], c[1]["amount"]) for c in refund_calls] == [("L-ITEM", 4500), ("L-SHIP", 695)]
+
+        # 2. Deliver E2 (> $250 -> deferred), then send signed /hooks approval.decided + refund.settled
+        d_e2 = json.loads(_std_call(
+            client,
+            "deliver",
+            {"product_id": "halden-trail", "request_id": "req-e2", "kind": "ticket.created", "virtual_now": "2026-12-14", "payload": {"ticket_id": "T-E2"}},
+            wh_id="wh-deliv-e2",
+        ).json()["result"]["content"][0]["text"])
+        assert d_e2["status"] == "deferred"
+
+        hk_body = json.dumps({"type": "approval.decided", "timestamp": "2026-12-14T10:20:00Z", "data": {"approval_id": "APPR-LIVE-1", "subject": "T-E2", "amount": 41200, "decision": "approved", "by": "tomas"}}).encode("utf-8")
+        ts_now = int(time.time())
+        hk_sig = compute_standard_webhook_signature(world_wh_secret, "wh-appr-1", ts_now, hk_body)
+        hk_resp = client.post(
+            "/hooks/halden-trail",
+            content=hk_body,
+            headers={"webhook-id": "wh-appr-1", "webhook-timestamp": str(ts_now), "webhook-signature": hk_sig, "Content-Type": "application/json"},
+        )
+        assert hk_resp.status_code == 200, hk_resp.text
+        assert any(c[0] == "payments_refund_line" and c[1]["amount"] == 41200 and c[1]["line_id"] == "L-TENT" for c in calls)
+
+        st_body = json.dumps({"type": "refund.settled", "timestamp": "2026-12-14T10:50:00Z", "data": {"refund_id": "ref-1", "order_id": "ORD-E2", "amount": 41200, "status": "settled"}}).encode("utf-8")
+        st_sig = compute_standard_webhook_signature(world_wh_secret, "wh-settle-1", ts_now, st_body)
+        assert client.post(
+            "/hooks",
+            content=st_body,
+            headers={"webhook-id": "wh-settle-1", "webhook-timestamp": str(ts_now), "webhook-signature": st_sig, "Content-Type": "application/json"},
+        ).status_code == 200

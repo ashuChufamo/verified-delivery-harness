@@ -110,6 +110,14 @@ CREATE TABLE IF NOT EXISTS run_budgets (
     kill_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS webhook_receipts (
+    webhook_id TEXT PRIMARY KEY,
+    status_code INTEGER NOT NULL,
+    content_type TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -667,3 +675,35 @@ class HarnessDB:
                 "SELECT * FROM run_budgets WHERE run_id = ?", (run_id,)
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def get_webhook_receipt(self, webhook_id: str) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM webhook_receipts WHERE webhook_id = ?", (webhook_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def record_webhook_receipt(
+        self, *, webhook_id: str, status_code: int, content_type: str, body_text: str
+    ) -> None:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO webhook_receipts (
+                    webhook_id, status_code, content_type, body_text, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (webhook_id, status_code, content_type, body_text, now),
+            )
+
+    def list_orders(self, product_id: str | None = None) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            if product_id:
+                rows = conn.execute(
+                    "SELECT * FROM orders WHERE product_id = ? ORDER BY updated_at DESC",
+                    (product_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM orders ORDER BY updated_at DESC").fetchall()
+            return [self._decode_order(r) for r in rows]

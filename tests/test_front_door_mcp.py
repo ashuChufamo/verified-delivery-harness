@@ -81,6 +81,29 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
         # Health endpoint works unauthenticated
         assert client.get("/healthz").status_code == 200
 
+        # MCP initialize + tools/list handshake
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "simhours-contract-test", "version": "1.0"},
+            },
+        }
+        init_raw = json.dumps(init_payload).encode("utf-8")
+        init_resp = client.post("/mcp", content=init_raw, headers=_signed_headers(secret, init_raw))
+        assert init_resp.status_code == 200, init_resp.text
+        assert "serverInfo" in init_resp.json()["result"]
+
+        tools_payload = {"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}}
+        tools_raw = json.dumps(tools_payload).encode("utf-8")
+        tools_resp = client.post("/mcp", content=tools_raw, headers=_signed_headers(secret, tools_raw))
+        assert tools_resp.status_code == 200, tools_resp.text
+        tool_names = {t["name"] for t in tools_resp.json()["result"]["tools"]}
+        assert {"describe", "submit_order", "order_status", "deliver"} <= tool_names
+
         # describe via /mcp and /
         desc = _mcp_call(client, secret, "describe", {}, path="/mcp")
         assert desc["contract_version"] == "1"
@@ -100,6 +123,7 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
         }
         sub1 = _mcp_call(client, secret, "submit_order", order_args)
         sub2 = _mcp_call(client, secret, "submit_order", order_args)
+        assert sub1 == sub2
         assert sub1["accepted"] is True
         assert sub1["product_id"] == sub2["product_id"] == "halden-trail"
 
@@ -112,7 +136,8 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
             time.sleep(0.05)
         assert status is not None
         assert status["state"] == "live", status
-        v1_sha = status["release"]["commit_sha"]
+        assert status["release"] == "v1"
+        v1_sha = app.state.db.get_live_release("halden-trail")["commit_sha"]
 
         # Verify commit exists in product repo and bare remote
         bare_repo = cfg.workdir / "remotes" / "halden-trail.git"
@@ -171,7 +196,7 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
                 break
             time.sleep(0.05)
         assert st2["state"] == "live", st2
-        assert st2["release"]["version"] == "v2"
+        assert st2["release"] == "v2"
 
         # Old ticket T-100 stays pinned to v1; new ticket T-200 goes to v2
         d_old = _mcp_call(

@@ -94,6 +94,12 @@ class MoldDrivenApp:
         self.mold = mold
         self.version = str(mold.get("version") or "v1")
         self.call_service = call_service
+        self._tool_schemas: dict[str, dict[str, Any]] = {}
+        for iface in self.mold.get("service_interfaces", []) or []:
+            if isinstance(iface, dict) and iface.get("name"):
+                schema = iface.get("inputSchema") or iface.get("input_schema") or {}
+                if isinstance(schema, dict):
+                    self._tool_schemas[str(iface["name"])] = schema
         self._halden_delegate: HaldenTrailApp | None = None
         if mold.get("domain") == "returns_and_refunds":
             self._halden_delegate = HaldenTrailApp(
@@ -103,6 +109,16 @@ class MoldDrivenApp:
                 call_service=call_service,
                 mold=mold,
             )
+
+    def _filter_args_for_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        schema = self._tool_schemas.get(tool)
+        if not isinstance(schema, dict):
+            return args
+        props = schema.get("properties")
+        if not isinstance(props, dict) or not props:
+            return args
+        filtered = {k: v for k, v in args.items() if k in props}
+        return filtered or args
 
     async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
         if self._halden_delegate is not None:
@@ -183,10 +199,15 @@ class MoldDrivenApp:
                     break
 
         if lookup_tool:
-            fetched = await self.call_service(str(lookup_tool), {"entity_id": entity_id, **payload})
-            if isinstance(fetched, dict):
-                for k, v in fetched.items():
-                    facts.setdefault(k, v)
+            raw_lookup_args = {"entity_id": entity_id, **payload}
+            filtered_lookup_args = self._filter_args_for_tool(str(lookup_tool), raw_lookup_args)
+            try:
+                fetched = await self.call_service(str(lookup_tool), filtered_lookup_args)
+                if isinstance(fetched, dict):
+                    for k, v in fetched.items():
+                        facts.setdefault(k, v)
+            except Exception:
+                pass
 
         # Derive standard virtual_now time deltas if scheduled_at / reference_time present
         now_dt = _parse_dt(virtual_now)
@@ -362,7 +383,7 @@ class MoldDrivenApp:
                 args["amount_cents"] = amount_cents
                 args["amount"] = float(Decimal(amount_cents) / Decimal(100))
             args["idempotency_key"] = op_key
-            await self.call_service(tool, args)
+            await self.call_service(tool, self._filter_args_for_tool(tool, args))
             self.db.claim_business_operation(
                 idempotency_key=op_key,
                 product_id=self.product_id,

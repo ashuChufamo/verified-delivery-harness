@@ -94,16 +94,16 @@ class DiscoveryEngine:
         prior_mold: dict[str, Any] | None = None,
         gateway_synthesize_fn: GatewaySynthesizeFn | None = None,
     ) -> tuple[dict[str, Any], list[QAProvenance], Mold]:
-        brief_raw = await brief_fn()
-        brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
-        people = self._extract_people(brief)
-
         discovered_tools: list[dict[str, Any]] = []
         if list_tools_fn is not None:
             try:
                 discovered_tools = await list_tools_fn()
             except Exception:
                 discovered_tools = []
+
+        brief_raw = await brief_fn()
+        brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
+        people = self._extract_people(brief)
 
         asked_normalized: set[str] = set()
         transcript: list[QAProvenance] = []
@@ -150,6 +150,9 @@ class DiscoveryEngine:
                 bucket = classify_role(role)
                 for topic, q in ROLE_QUESTION_TEMPLATES[bucket]:
                     await ask_once(pid, role, 1, topic, q)
+                for idx, sq in enumerate(person.get("suggested_questions") or []):
+                    if isinstance(sq, str) and sq.strip():
+                        await ask_once(pid, role, 1, f"suggested_{idx+1}", sq.strip())
 
         # Round 2: Conflict & Missing-Requirement Detection
         conflicts_resolved: list[dict[str, Any]] = []
@@ -261,16 +264,21 @@ class DiscoveryEngine:
         return brief, transcript, mold
 
     @staticmethod
-    def _extract_people(brief: dict[str, Any]) -> list[dict[str, str]]:
-        raw = brief.get("people") or brief.get("stakeholders") or []
-        people: list[dict[str, str]] = []
+    def _extract_people(brief: dict[str, Any]) -> list[dict[str, Any]]:
+        src = brief.get("data") if isinstance(brief.get("data"), dict) else brief
+        raw = src.get("people") or src.get("stakeholders") or src.get("personas") or []
+        if not raw and isinstance(src.get("world"), dict):
+            w = src["world"]
+            raw = w.get("people") or w.get("stakeholders") or w.get("personas") or []
+        people: list[dict[str, Any]] = []
         for item in raw:
             if isinstance(item, dict):
-                pid = str(item.get("person_id") or item.get("id") or item.get("name") or "").strip()
+                pid = str(item.get("person_id") or item.get("persona_id") or item.get("id") or item.get("name") or "").strip()
                 role = str(item.get("role") or item.get("title") or "stakeholder").strip()
-                name = str(item.get("name") or pid).strip()
+                name = str(item.get("display_name") or item.get("name") or pid).strip()
+                sugs = item.get("suggested_questions") or []
                 if pid:
-                    people.append({"person_id": pid, "name": name, "role": role})
+                    people.append({"person_id": pid, "name": name, "role": role, "suggested_questions": sugs})
         return people
 
     @staticmethod
@@ -281,12 +289,25 @@ class DiscoveryEngine:
         return None
 
     @staticmethod
-    def _infer_domain(request_text: str, brief: dict[str, Any], tools: list[dict[str, Any]]) -> str:
+    def _infer_domain(
+        request_text: str, brief: dict[str, Any], tools: list[dict[str, Any]], client_name: str = ""
+    ) -> str:
         explicit = str(brief.get("domain") or "").strip()
         if explicit:
             return explicit
-        text = (request_text + " " + " ".join(str(t.get("name", "")) for t in tools)).lower()
-        if any(k in text for k in ("refund", "return", "store credit", "helpdesk")):
+        tool_names = {str(t.get("name", "")) for t in tools}
+        text = (
+            client_name
+            + " "
+            + request_text
+            + " "
+            + str(brief.get("brief") or brief.get("request_text") or "")
+            + " "
+            + " ".join(tool_names)
+        ).lower()
+        if "contract check" in text or "contract-check" in text:
+            return "general_operations"
+        if any(k in text for k in ("refund", "return", "store credit", "halden", "payments_refund_line")):
             return "returns_and_refunds"
         if any(k in text for k in ("appointment", "reschedul", "booking", "calendar", "slot")):
             return "appointment_scheduling"
@@ -410,11 +431,11 @@ class DiscoveryEngine:
             "Generic polite sign-off when unspecified",
         )
 
-        chan_match = re.search(r"(#[a-z0-9_-]+)", full_text, re.IGNORECASE)
+        chan_match = re.search(r"(#[a-z0-9_-]+|\brefund-approvals\b)", full_text, re.IGNORECASE)
         approval_channel, _ = learn_param(
             "approval_channel",
             chan_match.group(1) if chan_match else None,
-            "#approvals",
+            "#refund-approvals" if domain == "returns_and_refunds" else "#approvals",
             "Default approval channel when unspecified",
         )
 
@@ -459,7 +480,7 @@ class DiscoveryEngine:
         prior_mold: dict[str, Any] | None,
         llm_rules: list[dict[str, Any]] | None = None,
     ) -> Mold:
-        domain = self._infer_domain(request_text, brief, discovered_tools)
+        domain = self._infer_domain(request_text, brief, discovered_tools, client_name=client_name)
         params, explicit_defaults = self._learn_parameters(
             domain=domain,
             request_text=request_text,

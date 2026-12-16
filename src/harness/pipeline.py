@@ -320,13 +320,23 @@ class OrderPipeline:
                 handler=handler,
                 health_check_fn=hc_fn,
             )
-            release_obj = {
+            repo_url_val = (
+                commit_rec.repo_url
+                if str(commit_rec.repo_url).startswith(("http://", "https://"))
+                else self.config.harness_repo_url
+            )
+            release_obj: dict[str, Any] = {
                 "product_id": product_id,
                 "version": version,
-                "repo_url": commit_rec.repo_url,
+                "repo_url": repo_url_val,
                 "commit_sha": commit_rec.commit_sha,
                 "notes": f"Autonomous verified release ({kind}, domain={mold.domain}) for run {run_id}",
             }
+            endpoints_obj: dict[str, str] | None = None
+            if self.config.public_url:
+                endpoints_obj = {"health": f"{self.config.public_url}/healthz"}
+                release_obj["webhook_url"] = f"{self.config.public_url}/hooks/{product_id}"
+                release_obj["endpoints"] = endpoints_obj
             self.db.record_release(
                 product_id=product_id,
                 run_id=run_id,
@@ -339,10 +349,15 @@ class OrderPipeline:
             )
             self._append_releases_md(release_obj, run_id)
 
-            if world_client is not None:
+            world_reachable = bool(
+                brief.get("mode") not in {"offline", "synthetic_fallback"}
+            )
+            if world_client is not None and world_reachable:
                 if kind == "change":
                     try:
-                        await world_client.report_change_live(order_id, version, commit_rec.commit_sha)
+                        await world_client.report_change_live(
+                            order_id, version, commit_rec.commit_sha, endpoints=endpoints_obj
+                        )
                     except Exception as notify_exc:
                         # v2 is already live and serving; record notification failure without rolling back or double-charging
                         self.ledger.record_stage(
@@ -410,7 +425,7 @@ class OrderPipeline:
         factory_token = str(world_cfg.get("factory_token", "")).strip()
         app_token = str(world_cfg.get("app_token", "")).strip()
         expires_at = world_cfg.get("expires_at")
-        if not mcp_url or not factory_token:
+        if not mcp_url or not factory_token or not mcp_url.startswith(("https://", "http://")):
             return None
         return WorldClient(
             mcp_url=mcp_url,
@@ -496,7 +511,12 @@ class OrderPipeline:
             return brief, len(transcript), mold
         except Exception as exc:
             async def _fallback_brief() -> dict[str, Any]:
-                return {"request_text": order["request_text"], "people": [], "discovery_warning": str(exc)}
+                return {
+                    "request_text": order["request_text"],
+                    "people": [],
+                    "mode": "synthetic_fallback",
+                    "discovery_warning": str(exc),
+                }
 
             async def _noop_ask(p: str, q: str) -> str:
                 return ""
@@ -508,6 +528,7 @@ class OrderPipeline:
                 client_name=order["client_name"],
                 virtual_now=order["virtual_now"],
                 policy_version=version,
+                change_text=order["request_text"] if order["kind"] == "change" else None,
                 prior_mold=prior_mold,
             )
             return brief, len(transcript), mold

@@ -158,6 +158,16 @@ class BlueGreenRuntimeManager:
                 # If ticket was opened under an earlier version and that slot is still hosted,
                 # preserve original ticket policy version across upgrades!
                 ticket_id = str(payload.get("ticket_id") or payload.get("id") or "")
+                if not ticket_id and payload.get("approval_id"):
+                    pending = self.db.get_business_operation(
+                        f"pending_approval:{product_id}:{payload['approval_id']}"
+                    )
+                    if isinstance(pending, dict) and pending.get("ticket_id"):
+                        ticket_id = str(pending["ticket_id"])
+                if not ticket_id and payload.get("subject"):
+                    subj = str(payload["subject"]).strip()
+                    if subj:
+                        ticket_id = subj
                 if ticket_id:
                     pinned = self.db.pin_or_get_ticket_policy(
                         product_id=product_id,

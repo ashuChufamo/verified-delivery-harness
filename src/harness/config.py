@@ -42,6 +42,9 @@ class HarnessConfig:
     git_author_name: str
     git_author_email: str
     default_deliver_timeout_seconds: float
+    public_url: str = ""
+    relay_key: str = ""
+    relay_url: str = "https://simhours.10academy.org/api/mcp/relay"
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> "HarnessConfig":
@@ -97,6 +100,11 @@ class HarnessConfig:
             default_deliver_timeout_seconds=float(
                 os.getenv("HARNESS_DELIVER_TIMEOUT_SECONDS", "55.0")
             ),
+            public_url=os.getenv("HARNESS_PUBLIC_URL", "").strip().rstrip("/"),
+            relay_key=os.getenv("SIMHOURS_RELAY_KEY", "").strip(),
+            relay_url=os.getenv(
+                "SIMHOURS_RELAY_URL", "https://simhours.10academy.org/api/mcp/relay"
+            ).strip(),
         )
 
     def ensure_dirs(self) -> None:

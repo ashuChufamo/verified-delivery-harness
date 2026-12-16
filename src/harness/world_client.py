@@ -15,6 +15,8 @@ from harness.db import utc_now_iso
 
 FACTORY_ONLY_TOOLS = frozenset(
     {
+        "view",
+        "ask_person",
         "world_brief",
         "world_ask",
         "practice_reset",
@@ -25,7 +27,11 @@ FACTORY_ONLY_TOOLS = frozenset(
 
 
 class WorldClientError(RuntimeError):
-    """Raised when a World MCP tool call fails permanently."""
+    """Raised when a World MCP tool call fails."""
+
+
+class NonRetryableWorldError(WorldClientError):
+    """Raised on permanent tool/client errors (401, invalid_args, out_of_stock, etc.)."""
 
 
 class WorldClient:
@@ -52,6 +58,8 @@ class WorldClient:
         self.expires_at = expires_at
         self._file_lock = threading.Lock()
         self._rpc_id = 0
+        self._tool_names: set[str] | None = None
+        self._ask_tool: str | None = None
 
     def is_token_expired(self, now_utc: datetime | None = None) -> bool:
         if not self.expires_at:
@@ -96,7 +104,7 @@ class WorldClient:
                 try:
                     resp = await client.post(self.mcp_url, headers=headers, json=rpc_payload)
                     if resp.status_code == 401:
-                        raise WorldClientError(f"Unauthorized (401) calling {method}")
+                        raise NonRetryableWorldError(f"Unauthorized (401) calling {method}")
                     if resp.status_code in {429, 502, 503, 504}:
                         raise WorldClientError(
                             f"Transient HTTP {resp.status_code} from {method}"
@@ -107,11 +115,11 @@ class WorldClient:
                         text_err = self._extract_text(data)
                         if "503" in text_err or "temporarily unavailable" in text_err.lower():
                             raise WorldClientError(f"Transient tool error in {method}: {text_err}")
-                        raise WorldClientError(f"Tool {method} returned error: {text_err}")
+                        raise NonRetryableWorldError(f"Tool {method} returned error: {text_err}")
                     return data
+                except NonRetryableWorldError:
+                    raise
                 except (httpx.TimeoutException, httpx.TransportError, WorldClientError) as exc:
-                    if isinstance(exc, WorldClientError) and "Unauthorized (401)" in str(exc):
-                        raise
                     last_err = exc
                     if attempt == max_attempts:
                         break
@@ -123,7 +131,9 @@ class WorldClient:
         """Dynamically discover scenario service schemas via MCP tools/list."""
         res = await self._post_rpc("tools/list", {}, use_app_token=use_app_token)
         if isinstance(res, dict) and isinstance(res.get("tools"), list):
-            return list(res["tools"])
+            tools = list(res["tools"])
+            self._tool_names = {str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name")}
+            return tools
         return []
 
     async def call_tool(
@@ -173,31 +183,80 @@ class WorldClient:
 
     @classmethod
     def _unwrap_result(cls, result: Any) -> Any:
-        if not isinstance(result, dict):
-            return result
-        if "structuredContent" in result and result["structuredContent"] is not None:
-            return result["structuredContent"]
-        text = cls._extract_text(result)
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return text
+        unwrapped: Any = result
+        if isinstance(result, dict):
+            if "structuredContent" in result and result["structuredContent"] is not None:
+                unwrapped = result["structuredContent"]
+            else:
+                text = cls._extract_text(result)
+                try:
+                    unwrapped = json.loads(text)
+                except json.JSONDecodeError:
+                    return text
+        if isinstance(unwrapped, dict) and "data" in unwrapped and (
+            "ok" in unwrapped or "error" in unwrapped or "grade" in unwrapped
+        ):
+            if unwrapped.get("ok") is False:
+                err_txt = json.dumps(unwrapped)
+                if "503" in err_txt or "temporarily unavailable" in err_txt.lower():
+                    raise WorldClientError(f"Transient tool envelope error: {err_txt}")
+                raise NonRetryableWorldError(f"Tool returned error: {err_txt}")
+            if unwrapped.get("data") is not None:
+                return unwrapped["data"]
+        return unwrapped
 
     async def world_brief(self) -> Any:
-        return await self.call_tool("world_brief", {}, use_app_token=False)
+        names = self._tool_names or set()
+        if "view" in names and "world_brief" not in names:
+            self._ask_tool = "ask_person"
+            return await self.call_tool("view", {}, use_app_token=False)
+        if "world_brief" in names and "view" not in names:
+            self._ask_tool = "world_ask"
+            return await self.call_tool("world_brief", {}, use_app_token=False)
+
+        # Heuristic when tools/list only listed scenario domain tools
+        prefer_view = "simhours.10academy.org" in self.mcp_url
+        first, second = ("view", "world_brief") if prefer_view else ("world_brief", "view")
+        try:
+            res = await self.call_tool(first, {}, use_app_token=False)
+            if isinstance(res, dict) and any(k in res for k in ("people", "personas", "brief", "request_text", "phase")):
+                self._ask_tool = "ask_person" if first == "view" else "world_ask"
+                return res
+        except WorldClientError:
+            pass
+        res2 = await self.call_tool(second, {}, use_app_token=False)
+        self._ask_tool = "ask_person" if second == "view" else "world_ask"
+        return res2
 
     async def world_ask(self, person_id: str, question: str) -> Any:
         started = time.perf_counter()
-        answer = await self.call_tool(
-            "world_ask", {"person_id": person_id, "question": question}, use_app_token=False
+        q_clamped = question[:500]
+        names = self._tool_names or set()
+        use_ask_person = (
+            self._ask_tool == "ask_person"
+            or ("ask_person" in names and "world_ask" not in names)
+            or (self._ask_tool is None and "simhours.10academy.org" in self.mcp_url)
         )
+        if not use_ask_person:
+            answer = await self.call_tool(
+                "world_ask", {"person_id": person_id, "question": q_clamped}, use_app_token=False
+            )
+        else:
+            try:
+                answer = await self.call_tool(
+                    "ask_person", {"persona_id": person_id, "question": q_clamped}, use_app_token=False
+                )
+            except WorldClientError:
+                answer = await self.call_tool(
+                    "world_ask", {"person_id": person_id, "question": q_clamped}, use_app_token=False
+                )
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         entry = {
             "timestamp": utc_now_iso(),
             "run_id": self.run_id,
             "product_id": self.product_id,
             "person_id": person_id,
-            "question": question,
+            "question": q_clamped,
             "answer": answer,
             "duration_ms": duration_ms,
         }
@@ -208,6 +267,8 @@ class WorldClient:
         return answer
 
     async def world_clock(self, *, use_app_token: bool = False) -> Any:
+        if self._tool_names is not None and "view" in self._tool_names and "world_clock" not in self._tool_names:
+            return await self.call_tool("view", {}, use_app_token=use_app_token)
         return await self.call_tool("world_clock", {}, use_app_token=use_app_token)
 
     async def practice_reset(self) -> Any:
@@ -219,10 +280,13 @@ class WorldClient:
         )
 
     async def report_change_live(
-        self, order_id: str, version: str, commit_sha: str
+        self,
+        order_id: str,
+        version: str,
+        commit_sha: str,
+        endpoints: dict[str, str] | None = None,
     ) -> Any:
-        return await self.call_tool(
-            "report_change_live",
-            {"order_id": order_id, "version": version, "commit_sha": commit_sha},
-            use_app_token=False,
-        )
+        args: dict[str, Any] = {"order_id": order_id, "version": version, "commit_sha": commit_sha}
+        if endpoints:
+            args["endpoints"] = endpoints
+        return await self.call_tool("report_change_live", args, use_app_token=False)

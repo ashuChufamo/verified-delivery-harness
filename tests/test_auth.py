@@ -1,7 +1,12 @@
 import time
 import pytest
 
-from harness.auth import AuthError, compute_signature, verify_simhours_request
+from harness.auth import (
+    AuthError,
+    compute_signature,
+    compute_standard_webhook_signature,
+    verify_simhours_request,
+)
 
 
 def test_valid_bearer_and_hmac():
@@ -16,6 +21,41 @@ def test_valid_bearer_and_hmac():
         secret=secret,
         now_ts=ts,
     )
+
+
+def test_valid_standard_webhook_whsec():
+    secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}'
+    wh_id = "msg_123"
+    ts = int(time.time())
+    sig = compute_standard_webhook_signature(secret, wh_id, ts, body)
+    verify_simhours_request(
+        webhook_id=wh_id,
+        webhook_timestamp=str(ts),
+        webhook_signature=sig,
+        raw_body=body,
+        secret=secret,
+        now_ts=ts,
+    )
+    # Wrong signature & 1-hour-old timestamp must reject
+    with pytest.raises(AuthError):
+        verify_simhours_request(
+            webhook_id=wh_id,
+            webhook_timestamp=str(ts),
+            webhook_signature="v1,invalid",
+            raw_body=body,
+            secret=secret,
+            now_ts=ts,
+        )
+    with pytest.raises(AuthError):
+        verify_simhours_request(
+            webhook_id=wh_id,
+            webhook_timestamp=str(ts - 3600),
+            webhook_signature=compute_standard_webhook_signature(secret, wh_id, ts - 3600, body),
+            raw_body=body,
+            secret=secret,
+            now_ts=ts,
+        )
 
 
 def test_rejects_bad_bearer():

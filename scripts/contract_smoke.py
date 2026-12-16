@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from harness.auth import compute_signature
+from harness.auth import compute_signature, compute_standard_webhook_signature
 
 
 def call_tool(base_url: str, secret: str, name: str, arguments: dict) -> dict:
@@ -20,13 +20,23 @@ def call_tool(base_url: str, secret: str, name: str, arguments: dict) -> dict:
     }
     raw = json.dumps(payload).encode("utf-8")
     ts = int(time.time())
-    sig = compute_signature(secret, ts, raw)
-    headers = {
-        "Authorization": f"Bearer {secret}",
-        "X-SimHours-Signature": f"t={ts},v1={sig}",
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
+    if secret.startswith("whsec_"):
+        wh_id = f"smoke-{ts}"
+        headers = {
+            "webhook-id": wh_id,
+            "webhook-timestamp": str(ts),
+            "webhook-signature": compute_standard_webhook_signature(secret, wh_id, ts, raw),
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+    else:
+        sig = compute_signature(secret, ts, raw)
+        headers = {
+            "Authorization": f"Bearer {secret}",
+            "X-SimHours-Signature": f"t={ts},v1={sig}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
     url = base_url.rstrip("/") + "/mcp"
     resp = httpx.post(url, content=raw, headers=headers, timeout=15.0)
     resp.raise_for_status()

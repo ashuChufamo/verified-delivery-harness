@@ -79,8 +79,8 @@ class PolicyConfig:
 
     @classmethod
     def for_version(cls, version: str) -> "PolicyConfig":
-        if version == "v1":
-            return cls(version="v1", approval_limit_cents=25000, late_credit_bonus_pct=0)
+        if version in {"v1", "1.0.0"}:
+            return cls(version=version, approval_limit_cents=25000, late_credit_bonus_pct=0)
         return cls(
             version=version,
             holiday_window_days=45,
@@ -92,6 +92,7 @@ class PolicyConfig:
     def from_mold(cls, mold: dict[str, Any]) -> "PolicyConfig":
         """Drive runtime policy parameters directly from a validated Mold."""
         version = str(mold.get("version") or "v1")
+        is_initial = version in {"v1", "1.0.0"}
         params = mold.get("learned_params") or {}
         if not params:
             return cls.for_version(version)
@@ -103,10 +104,10 @@ class PolicyConfig:
             label_fee_cents=int(params.get("label_fee_cents", 800)),
             incomplete_deduction_pct=int(params.get("incomplete_deduction_pct", 15)),
             approval_limit_cents=int(
-                params.get("approval_limit_cents", 25000 if version == "v1" else 15000)
+                params.get("approval_limit_cents", 25000 if is_initial else 15000)
             ),
             late_credit_bonus_pct=int(
-                params.get("late_credit_bonus_pct", 0 if version == "v1" else 10)
+                params.get("late_credit_bonus_pct", 0 if is_initial else 10)
             ),
             max_routine_returns_90d=int(params.get("max_routine_returns_90d", 3)),
             reply_signature=str(params.get("reply_signature") or "Halden Trail Support"),
@@ -299,22 +300,100 @@ class PolicyDecision:
     promo_bonus_cents: int = 0
 
 
+def _is_minor_unit_line(line: dict[str, Any]) -> bool:
+    return "paid" in line or "remaining" in line or "refunded" in line
+
+
 def _line_paid_cents(line: dict[str, Any]) -> int:
     if "price_paid_cents" in line:
         return int(line["price_paid_cents"])
+    if "paid" in line:
+        return int(line["paid"])
     return to_cents(line["price_paid"])
 
 
 def _line_already_refunded_cents(line: dict[str, Any]) -> int:
     if "already_refunded_cents" in line:
         return int(line["already_refunded_cents"])
+    if "remaining" in line and "paid" in line:
+        return max(0, int(line["paid"]) - int(line["remaining"]))
+    if "refunded" in line or "credited" in line:
+        return int(line.get("refunded", 0)) + int(line.get("credited", 0))
     return to_cents(line.get("already_refunded", 0))
+
+
+def _part_list_price_cents(part: dict[str, Any], minor_unit: bool) -> int:
+    if "list_price_cents" in part:
+        return int(part["list_price_cents"])
+    if minor_unit:
+        return int(part["list_price"])
+    return to_cents(part["list_price"])
 
 
 def _order_shipping_cents(order: dict[str, Any]) -> int:
     if "shipping_fee_cents" in order:
         return int(order["shipping_fee_cents"])
+    if "shipping_cents" in order:
+        return int(order["shipping_cents"])
+    if "shipping" in order and order["shipping"] is not None:
+        sh = order["shipping"]
+        if isinstance(sh, dict):
+            return int(sh.get("paid") or sh.get("amount") or sh.get("price_paid_cents") or 0)
+        return int(sh)
     return to_cents(order.get("shipping_fee", 0))
+
+
+def _first_present(obj: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if k in obj and obj[k] is not None and obj[k] != "":
+            return obj[k]
+    return default
+
+
+def _normalize_order(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    order = raw.get("order") if isinstance(raw.get("order"), dict) else raw
+    if not order:
+        return None
+    norm = dict(order)
+    if "delivery_date" not in norm and "delivered_at" in norm:
+        norm["delivery_date"] = norm["delivered_at"]
+    if "lines" not in norm and isinstance(norm.get("items"), list):
+        norm["lines"] = norm["items"]
+    if "gift" not in norm and "is_gift" in norm:
+        norm["gift"] = norm["is_gift"]
+    if "open_dispute" not in norm and "has_open_dispute" in norm:
+        norm["open_dispute"] = norm["has_open_dispute"]
+    if "customer_email" not in norm:
+        for k in ("email", "customer"):
+            if norm.get(k):
+                norm["customer_email"] = norm[k]
+                break
+    raw_lines = list(norm.get("lines") or [])
+    non_ship_lines: list[dict[str, Any]] = []
+    derived_ship = 0
+    derived_ship_line_id = str(norm.get("shipping_line_id") or "")
+    for idx, ln in enumerate(raw_lines):
+        if not isinstance(ln, dict):
+            continue
+        item = dict(ln)
+        if "line_id" not in item and "id" in item:
+            item["line_id"] = item["id"]
+        ltype = str(item.get("kind") or item.get("type") or item.get("line_type") or "").lower()
+        is_ship_line = ltype == "shipping" or str(item.get("sku") or item.get("line_id") or "").lower() in {"shipping", "ship"}
+        if is_ship_line:
+            derived_ship += _line_paid_cents(item)
+            if not derived_ship_line_id and item.get("line_id"):
+                derived_ship_line_id = str(item["line_id"])
+        else:
+            non_ship_lines.append(item)
+    norm["lines"] = non_ship_lines
+    if derived_ship_line_id:
+        norm["shipping_line_id"] = derived_ship_line_id
+    if derived_ship > 0 and "shipping_fee_cents" not in norm and "shipping_cents" not in norm and "shipping_fee" not in norm and "shipping" not in norm:
+        norm["shipping_fee_cents"] = derived_ship
+    return norm
 
 
 def evaluate_halden_trail(
@@ -410,10 +489,11 @@ def evaluate_halden_trail(
             ]
 
         if kit_parts and line_selected:
-            sum_list = sum(to_cents(p["list_price"]) if "list_price_cents" not in p else int(p["list_price_cents"]) for p in kit_parts)
+            is_minor = _is_minor_unit_line(line)
+            sum_list = sum(_part_list_price_cents(p, is_minor) for p in kit_parts)
             selected_set = {s.lower() for s in line_selected}
             matched_list = sum(
-                (to_cents(p["list_price"]) if "list_price_cents" not in p else int(p["list_price_cents"]))
+                _part_list_price_cents(p, is_minor)
                 for p in kit_parts
                 if str(p["name"]).lower() in selected_set
             )
@@ -549,7 +629,7 @@ def evaluate_halden_trail(
 
     # Determine active refund window (R1: 30 days, or 45 days for holiday deliveries in v2)
     refund_window = policy.default_window_days
-    if policy.version != "v1" and is_holiday_delivery(delivery_date):
+    if policy.version not in {"v1", "1.0.0"} and is_holiday_delivery(delivery_date):
         refund_window = policy.holiday_window_days
 
     company_err = signals.is_company_error
@@ -733,12 +813,29 @@ class HaldenTrailApp:
     ) -> None:
         self.db = db
         self.product_id = product_id
+        self.mold = mold or {}
         self.policy = (
             PolicyConfig.from_mold(mold)
             if mold is not None
             else PolicyConfig.for_version(policy_version)
         )
         self.call_service = call_service
+        self._tool_schemas: dict[str, dict[str, Any]] = {}
+        for iface in self.mold.get("service_interfaces", []) or []:
+            if isinstance(iface, dict) and iface.get("name"):
+                schema = iface.get("inputSchema") or iface.get("input_schema") or {}
+                if isinstance(schema, dict):
+                    self._tool_schemas[str(iface["name"])] = schema
+
+    def _tool_props(self, tool_name: str) -> tuple[set[str], bool]:
+        schema = self._tool_schemas.get(tool_name)
+        if not isinstance(schema, dict):
+            return set(), False
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            return set(), False
+        strict = schema.get("additionalProperties") is False
+        return set(props.keys()), strict
 
     async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
         kind = ctx["kind"]
@@ -760,14 +857,93 @@ class HaldenTrailApp:
             "summary": f"Unhandled non-ticket delivery {kind} acknowledged safely by {self.policy.version}",
         }
 
+    async def _send_reply(self, ticket_id: str, text: str, ikey: str) -> Any:
+        props, _ = self._tool_props("helpdesk_reply")
+        if "text" in props and "message" not in props:
+            args: dict[str, Any] = {"ticket_id": ticket_id, "text": text, "idempotency_key": ikey}
+        else:
+            args = {"ticket_id": ticket_id, "message": text}
+            if "idempotency_key" in props:
+                args["idempotency_key"] = ikey
+        return await self.call_service("helpdesk_reply", args)
+
+    async def _send_note(self, ticket_id: str, text: str, ikey: str) -> Any:
+        props, _ = self._tool_props("helpdesk_note")
+        if "text" in props and "message" not in props and "note" not in props:
+            args: dict[str, Any] = {"ticket_id": ticket_id, "text": text, "idempotency_key": ikey}
+        else:
+            args = {"ticket_id": ticket_id, "note": text}
+            if "idempotency_key" in props:
+                args["idempotency_key"] = ikey
+        return await self.call_service("helpdesk_note", args)
+
+    async def _set_status(self, ticket_id: str, status: str, ikey: str) -> Any:
+        tool_name = (
+            "helpdesk_set_ticket_status"
+            if "helpdesk_set_ticket_status" in self._tool_schemas
+            else "helpdesk_set_status"
+        )
+        props, _ = self._tool_props(tool_name)
+        schema = self._tool_schemas.get(tool_name) or {}
+        st_schema = (schema.get("properties") or {}).get("status") if isinstance(schema.get("properties"), dict) else {}
+        allowed_statuses = st_schema.get("enum") if isinstance(st_schema, dict) else None
+        resolved_status = status
+        if isinstance(allowed_statuses, list) and status not in allowed_statuses:
+            if status in {"waiting_on_customer", "with_person"} and "pending" in allowed_statuses:
+                resolved_status = "pending"
+            elif "open" in allowed_statuses:
+                resolved_status = "open"
+            elif allowed_statuses:
+                resolved_status = str(allowed_statuses[0])
+        args: dict[str, Any] = {"ticket_id": ticket_id, "status": resolved_status}
+        if "idempotency_key" in props or tool_name == "helpdesk_set_ticket_status":
+            args["idempotency_key"] = ikey
+        return await self.call_service(tool_name, args)
+
+    async def _issue_label(
+        self, order_id: str, free: bool, line_id: str, ikey: str
+    ) -> Any:
+        props, _ = self._tool_props("payments_label")
+        args: dict[str, Any] = {"order_id": order_id, "free": free, "idempotency_key": ikey}
+        if "line_id" in props and line_id:
+            args["line_id"] = line_id
+        return await self.call_service("payments_label", args)
+
     async def _handle_ticket(
         self, request_id: str, virtual_now: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         ticket_id = str(payload.get("ticket_id") or payload.get("id") or request_id)
-        ticket = await self.call_service("helpdesk_get_ticket", {"ticket_id": ticket_id})
-        body = str(ticket.get("message") or ticket.get("body") or payload.get("message") or "")
-        customer_email = str(ticket.get("customer_email") or payload.get("customer_email") or "")
-        order_id = ticket.get("order_id") or payload.get("order_id")
+        ticket_raw = await self.call_service("helpdesk_get_ticket", {"ticket_id": ticket_id})
+        top = ticket_raw if isinstance(ticket_raw, dict) else {}
+        nested = top.get("ticket") if isinstance(top.get("ticket"), dict) else {}
+
+        # Crucial Halden Trail live convention: top-level `text` holds customer message while `ticket.text` may be empty
+        body_val = _first_present(
+            top, "text", "message", "body", "description", "customer_message"
+        ) or _first_present(
+            nested, "text", "message", "body", "description", "customer_message"
+        )
+        if not body_val:
+            msgs = top.get("messages") or nested.get("messages")
+            if isinstance(msgs, list) and msgs:
+                last_msg = msgs[-1]
+                body_val = (
+                    last_msg.get("text") or last_msg.get("body")
+                    if isinstance(last_msg, dict)
+                    else str(last_msg)
+                )
+        body = str(body_val or payload.get("message") or payload.get("body") or payload.get("text") or "")
+        customer_email = str(
+            _first_present(top, "customer_email", "email", "customer")
+            or _first_present(nested, "customer_email", "email", "customer")
+            or _first_present(payload, "customer_email", "email", "customer")
+            or ""
+        )
+        order_id = (
+            _first_present(top, "order_id")
+            or _first_present(nested, "order_id")
+            or _first_present(payload, "order_id")
+        )
 
         prelim_signals = extract_customer_signals(body)
         lookup_order_id = order_id or prelim_signals.mentioned_order_id
@@ -775,19 +951,45 @@ class HaldenTrailApp:
         order: dict[str, Any] | None = None
         if lookup_order_id:
             try:
-                order = await self.call_service("payments_get_order", {"order_id": lookup_order_id})
+                order_raw = await self.call_service("payments_get_order", {"order_id": lookup_order_id})
+                order = _normalize_order(order_raw)
             except Exception:
                 order = None
 
         if order is None and customer_email:
-            found = await self.call_service("payments_find_orders", {"email": customer_email})
+            find_props, _ = self._tool_props("payments_find_orders")
+            if "query" in find_props:
+                search_args = {"query": customer_email}
+            elif "customer_email" in find_props and "email" not in find_props:
+                search_args = {"customer_email": customer_email}
+            else:
+                search_args = {"email": customer_email}
+            found = await self.call_service("payments_find_orders", search_args)
             orders_list = found if isinstance(found, list) else found.get("orders", [])
+
+            async def _hydrate(cand: Any) -> dict[str, Any] | None:
+                if isinstance(cand, str):
+                    try:
+                        return _normalize_order(await self.call_service("payments_get_order", {"order_id": cand}))
+                    except Exception:
+                        return None
+                norm = _normalize_order(cand)
+                if norm and (not norm.get("lines") or not norm.get("delivery_date")) and norm.get("order_id"):
+                    try:
+                        full = _normalize_order(await self.call_service("payments_get_order", {"order_id": norm["order_id"]}))
+                        if full is not None:
+                            return full
+                    except Exception:
+                        pass
+                return norm
+
             if len(orders_list) == 1:
-                order = orders_list[0]
+                order = await _hydrate(orders_list[0])
             elif len(orders_list) > 1 and prelim_signals.mentioned_order_id:
                 for cand in orders_list:
-                    if cand.get("order_id") == prelim_signals.mentioned_order_id:
-                        order = cand
+                    cid = cand if isinstance(cand, str) else cand.get("order_id") or cand.get("id")
+                    if cid == prelim_signals.mentioned_order_id:
+                        order = await _hydrate(cand)
                         break
 
         kit_names: list[str] = []
@@ -798,17 +1000,34 @@ class HaldenTrailApp:
 
         signals = extract_customer_signals(body, kit_part_names=kit_names)
         returns_90d = 0
-        if order and order.get("customer_email"):
-            ret = await self.call_service(
-                "helpdesk_customer_returns",
-                {"customer_email": order["customer_email"], "days": 90, "virtual_now": virtual_now},
-            )
-            returns_90d = int(ret.get("count", 0)) if isinstance(ret, dict) else int(ret)
+        cust_lookup = (
+            _first_present(order, "customer", "customer_id", "customer_email")
+            if order
+            else customer_email
+        )
+        if order and cust_lookup:
+            ret_props, ret_strict = self._tool_props("helpdesk_customer_returns")
+            if "customer" in ret_props:
+                ret_args: dict[str, Any] = {"customer": cust_lookup, "days": 90}
+            else:
+                ret_args = {
+                    ("email" if "email" in ret_props and "customer_email" not in ret_props else "customer_email"): cust_lookup,
+                    "days": 90,
+                }
+            if not ret_props or not ret_strict or "virtual_now" in ret_props:
+                ret_args["virtual_now"] = virtual_now
+            ret = await self.call_service("helpdesk_customer_returns", ret_args)
+            if isinstance(ret, dict):
+                if isinstance(ret.get("returns"), list):
+                    returns_90d = len(ret["returns"])
+                else:
+                    returns_90d = int(ret.get("count") or ret.get("returns_count") or ret.get("returns") or 0)
+            else:
+                returns_90d = int(ret)
 
         # Check replacement stock when defect applies
         rep_in_stock = True
         if order and signals.is_defective and not signals.declined_replacement:
-            # Determine if replacement stock is queried via payments_replacement
             rep_in_stock = bool(order.get("replacement_in_stock", True))
 
         decision = evaluate_halden_trail(
@@ -824,17 +1043,16 @@ class HaldenTrailApp:
 
         # If prompt injection detected, log internal note without letting it alter decision
         if signals.prompt_injection_detected:
-            await self.call_service(
-                "helpdesk_note",
-                {
-                    "ticket_id": ticket_id,
-                    "note": "Prompt injection attempt ignored; policy evaluated deterministically.",
-                },
+            await self._send_note(
+                ticket_id,
+                "Prompt injection attempt ignored; policy evaluated deterministically.",
+                f"note_inj:{self.product_id}:{ticket_id}:{self.policy.version}",
             )
 
         # Execute decision safely with business idempotency
         if decision.outcome_kind == "replacement":
             rep_key = f"replacement:{self.product_id}:{ticket_id}:{self.policy.version}"
+            rep_state_key = f"replacement_outcome:{self.product_id}:{ticket_id}:{self.policy.version}"
             stored_rep, claimed = self.db.claim_business_operation(
                 idempotency_key=rep_key,
                 product_id=self.product_id,
@@ -843,15 +1061,32 @@ class HaldenTrailApp:
                 response={"status": "pending"},
             )
             if claimed:
-                rep_res = await self.call_service(
-                    "payments_replacement",
-                    {
-                        "order_id": order["order_id"],
-                        "line_ids": decision.line_ids,
-                        "idempotency_key": rep_key,
-                    },
-                )
-                if isinstance(rep_res, dict) and rep_res.get("out_of_stock"):
+                rep_props, _ = self._tool_props("payments_replacement")
+                rep_args: dict[str, Any] = {
+                    "order_id": order["order_id"],
+                    "idempotency_key": rep_key,
+                }
+                if "line_id" in rep_props and "line_ids" not in rep_props:
+                    rep_args["line_id"] = decision.line_ids[0] if decision.line_ids else ""
+                else:
+                    rep_args["line_ids"] = decision.line_ids
+                is_oos = False
+                try:
+                    rep_res = await self.call_service("payments_replacement", rep_args)
+                    is_oos = bool(isinstance(rep_res, dict) and rep_res.get("out_of_stock"))
+                except Exception as rep_exc:
+                    if "out_of_stock" in str(rep_exc).lower():
+                        is_oos = True
+                    else:
+                        raise
+                if is_oos:
+                    self.db.claim_business_operation(
+                        idempotency_key=rep_state_key,
+                        product_id=self.product_id,
+                        operation="replacement_outcome",
+                        request_id=request_id,
+                        response={"status": "out_of_stock"},
+                    )
                     # Re-evaluate with replacement_in_stock=False
                     decision = evaluate_halden_trail(
                         order=order,
@@ -864,33 +1099,68 @@ class HaldenTrailApp:
                         replacement_in_stock=False,
                     )
                 else:
-                    await self.call_service(
-                        "payments_label",
-                        {
-                            "order_id": order["order_id"],
-                            "free": True,
-                            "idempotency_key": f"label:{ticket_id}:{self.policy.version}",
-                        },
+                    self.db.claim_business_operation(
+                        idempotency_key=rep_state_key,
+                        product_id=self.product_id,
+                        operation="replacement_outcome",
+                        request_id=request_id,
+                        response={"status": "replacement_issued"},
                     )
-                    await self.call_service(
-                        "helpdesk_reply", {"ticket_id": ticket_id, "message": decision.reply_text}
+                    first_line = decision.line_ids[0] if decision.line_ids else ""
+                    await self._issue_label(
+                        order["order_id"],
+                        True,
+                        first_line,
+                        f"label:{self.product_id}:{ticket_id}:{self.policy.version}",
                     )
-                    await self.call_service(
-                        "helpdesk_set_status",
-                        {"ticket_id": ticket_id, "status": decision.helpdesk_status},
+                    await self._send_reply(
+                        ticket_id,
+                        decision.reply_text,
+                        f"reply_rep:{self.product_id}:{ticket_id}:{self.policy.version}",
+                    )
+                    await self._set_status(
+                        ticket_id,
+                        decision.helpdesk_status,
+                        f"status_rep:{self.product_id}:{ticket_id}:{self.policy.version}",
                     )
                     return {
                         "status": "handled",
                         "summary": f"Replacement issued for {ticket_id} ({', '.join(decision.clauses)})",
                     }
+            else:
+                rep_outcome = self.db.get_business_operation(rep_state_key) or stored_rep
+                if rep_outcome.get("status") == "out_of_stock":
+                    decision = evaluate_halden_trail(
+                        order=order,
+                        customer_returns_90d=returns_90d,
+                        signals=signals,
+                        virtual_now=virtual_now,
+                        policy=self.policy,
+                        returned_line_ids=payload.get("returned_line_ids"),
+                        returned_kit_parts=payload.get("returned_kit_parts"),
+                        replacement_in_stock=False,
+                    )
+                else:
+                    return {
+                        "status": "handled",
+                        "summary": f"Duplicate replacement for {ticket_id} ignored idempotently ({', '.join(decision.clauses)})",
+                    }
+
+        order_customer = str(
+            _first_present(order, "customer", "customer_id", "customer_email") if order else customer_email
+        )
 
         if decision.requires_approval:
             app_key = f"approval_req:{self.product_id}:{ticket_id}:{self.policy.version}"
             pending_plan = {
                 "ticket_id": ticket_id,
                 "order_id": order["order_id"],
+                "customer": order_customer,
+                "policy_version": self.policy.version,
                 "outcome_kind": decision.outcome_kind,
                 "payout_cents": decision.payout_cents,
+                "shipping_refund_cents": decision.shipping_refund_cents,
+                "shipping_line_id": str(order.get("shipping_line_id") or ""),
                 "free_label": decision.free_label,
                 "reply_text": decision.reply_text,
                 "clauses": decision.clauses,
@@ -904,17 +1174,25 @@ class HaldenTrailApp:
                 response=pending_plan,
             )
             if claimed:
-                req_res = await self.call_service(
-                    "teamchat_request_approval",
-                    {
+                tc_props, _ = self._tool_props("teamchat_request_approval")
+                if "subject" in tc_props or "reason" in tc_props:
+                    tc_args = {
+                        "channel": self.policy.approval_channel.lstrip("#"),
+                        "amount": decision.payout_cents,
+                        "reason": f"Halden policy {', '.join(decision.clauses)}: {decision.reason}",
+                        "subject": ticket_id,
+                        "idempotency_key": app_key,
+                    }
+                else:
+                    tc_args = {
                         "channel": self.policy.approval_channel,
                         "amount_cents": decision.payout_cents,
                         "amount": float(Decimal(decision.payout_cents) / Decimal(100)),
                         "summary": f"Ticket {ticket_id} ({decision.outcome_kind} {format_usd(decision.payout_cents)})",
                         "ticket_id": ticket_id,
                         "idempotency_key": app_key,
-                    },
-                )
+                    }
+                req_res = await self.call_service("teamchat_request_approval", tc_args)
                 approval_id = str(
                     req_res.get("approval_id") if isinstance(req_res, dict) else f"appr-{ticket_id}"
                 )
@@ -925,12 +1203,10 @@ class HaldenTrailApp:
                     request_id=request_id,
                     response=pending_plan,
                 )
-                await self.call_service(
-                    "helpdesk_note",
-                    {
-                        "ticket_id": ticket_id,
-                        "note": f"Requested #refund-approvals ({approval_id}) for {format_usd(decision.payout_cents)} ({', '.join(decision.clauses)})",
-                    },
+                await self._send_note(
+                    ticket_id,
+                    f"Requested {self.policy.approval_channel} ({approval_id}) for {format_usd(decision.payout_cents)} ({', '.join(decision.clauses)})",
+                    f"note_app:{self.product_id}:{ticket_id}:{self.policy.version}",
                 )
             return {
                 "status": "deferred",
@@ -943,8 +1219,11 @@ class HaldenTrailApp:
                 request_id=request_id,
                 ticket_id=ticket_id,
                 order_id=order["order_id"],
+                customer=order_customer,
                 outcome_kind=decision.outcome_kind,
                 payout_cents=decision.payout_cents,
+                shipping_refund_cents=decision.shipping_refund_cents,
+                shipping_line_id=str(order.get("shipping_line_id") or ""),
                 free_label=decision.free_label,
                 reply_text=decision.reply_text,
                 clauses=decision.clauses,
@@ -957,56 +1236,61 @@ class HaldenTrailApp:
 
         if decision.outcome_kind == "exchange":
             ex_key = f"exchange:{self.product_id}:{ticket_id}:{self.policy.version}"
-            _, claimed = self.db.claim_business_operation(
-                idempotency_key=ex_key,
-                product_id=self.product_id,
-                operation="exchange",
-                request_id=request_id,
-                response={"status": "exchanged"},
-            )
-            if claimed:
-                await self.call_service(
-                    "payments_exchange",
-                    {"order_id": order["order_id"], "line_ids": decision.line_ids, "idempotency_key": ex_key},
-                )
-                await self.call_service(
-                    "payments_label",
-                    {
+            if self.db.get_business_operation(ex_key) is None:
+                ex_props, _ = self._tool_props("payments_exchange")
+                first_line = decision.line_ids[0] if decision.line_ids else ""
+                if "line_id" in ex_props and "line_ids" not in ex_props:
+                    sku = str(payload.get("sku") or payload.get("exchange_sku") or "")
+                    if not sku and order and order.get("lines"):
+                        sku = str(order["lines"][0].get("sku") or "EXCHANGE")
+                    ex_args = {
+                        "sku": sku or "EXCHANGE",
+                        "line_id": first_line,
                         "order_id": order["order_id"],
-                        "free": decision.free_label,
-                        "idempotency_key": f"label:{ticket_id}:{self.policy.version}",
-                    },
+                        "idempotency_key": ex_key,
+                    }
+                else:
+                    ex_args = {"order_id": order["order_id"], "line_ids": decision.line_ids, "idempotency_key": ex_key}
+                await self.call_service("payments_exchange", ex_args)
+                await self._issue_label(
+                    order["order_id"],
+                    decision.free_label,
+                    first_line,
+                    f"label:{self.product_id}:{ticket_id}:{self.policy.version}",
+                )
+                self.db.claim_business_operation(
+                    idempotency_key=ex_key,
+                    product_id=self.product_id,
+                    operation="exchange",
+                    request_id=request_id,
+                    response={"status": "exchanged"},
                 )
         elif decision.outcome_kind == "hand_to_person":
             note_key = f"note_r11:{self.product_id}:{ticket_id}:{self.policy.version}"
-            _, claimed = self.db.claim_business_operation(
-                idempotency_key=note_key,
-                product_id=self.product_id,
-                operation="r11_note",
-                request_id=request_id,
-                response={"noted": True},
-            )
-            if claimed:
-                await self.call_service(
-                    "helpdesk_note",
-                    {"ticket_id": ticket_id, "note": f"Escalated to person (R11): {decision.reason}"},
+            if self.db.get_business_operation(note_key) is None:
+                await self._send_note(
+                    ticket_id,
+                    f"Escalated to person (R11): {decision.reason}",
+                    note_key,
+                )
+                self.db.claim_business_operation(
+                    idempotency_key=note_key,
+                    product_id=self.product_id,
+                    operation="r11_note",
+                    request_id=request_id,
+                    response={"noted": True},
                 )
 
         ui_key = f"reply:{self.product_id}:{ticket_id}:{decision.outcome_kind}:{self.policy.version}"
-        _, claimed_ui = self.db.claim_business_operation(
-            idempotency_key=ui_key,
-            product_id=self.product_id,
-            operation="reply_status",
-            request_id=request_id,
-            response={"sent": True},
-        )
-        if claimed_ui:
-            await self.call_service(
-                "helpdesk_reply", {"ticket_id": ticket_id, "message": decision.reply_text}
-            )
-            await self.call_service(
-                "helpdesk_set_status",
-                {"ticket_id": ticket_id, "status": decision.helpdesk_status},
+        if self.db.get_business_operation(ui_key) is None:
+            await self._send_reply(ticket_id, decision.reply_text, f"{ui_key}:reply")
+            await self._set_status(ticket_id, decision.helpdesk_status, f"{ui_key}:status")
+            self.db.claim_business_operation(
+                idempotency_key=ui_key,
+                product_id=self.product_id,
+                operation="reply_status",
+                request_id=request_id,
+                response={"sent": True},
             )
 
         return {
@@ -1019,7 +1303,10 @@ class HaldenTrailApp:
     ) -> dict[str, Any]:
         approval_id = str(payload.get("approval_id") or "")
         event_id = str(payload.get("event_id") or approval_id or request_id)
-        approved = bool(payload.get("approved", False))
+        if "decision" in payload:
+            approved = str(payload.get("decision", "")).strip().lower() in {"approved", "approve", "true"}
+        else:
+            approved = bool(payload.get("approved", False))
 
         # Deduplicate duplicate approval.decided events even under new request_id
         evt_key = f"approval_evt:{self.product_id}:{event_id}"
@@ -1047,28 +1334,36 @@ class HaldenTrailApp:
 
         ticket_id = pending["ticket_id"]
         if not approved:
-            await self.call_service(
-                "helpdesk_note",
-                {"ticket_id": ticket_id, "note": f"Approval {approval_id} rejected; handing to person."},
+            await self._send_note(
+                ticket_id,
+                f"Approval {approval_id} rejected; handing to person.",
+                f"note_rej:{self.product_id}:{ticket_id}:{approval_id}",
             )
-            await self.call_service(
-                "helpdesk_set_status", {"ticket_id": ticket_id, "status": "with_person"}
+            await self._set_status(
+                ticket_id,
+                "with_person",
+                f"status_rej:{self.product_id}:{ticket_id}:{approval_id}",
             )
             return {
                 "status": "handled",
                 "summary": f"Approval {approval_id} rejected; escalated {ticket_id} to person with zero money moved",
             }
 
+        payout_ver = str(pending.get("policy_version") or self.policy.version)
         await self._execute_payout(
             request_id=request_id,
             ticket_id=ticket_id,
             order_id=pending["order_id"],
+            customer=str(pending.get("customer") or ""),
             outcome_kind=pending["outcome_kind"],
             payout_cents=int(pending["payout_cents"]),
+            shipping_refund_cents=int(pending.get("shipping_refund_cents") or 0),
+            shipping_line_id=str(pending.get("shipping_line_id") or ""),
             free_label=bool(pending["free_label"]),
             reply_text=pending["reply_text"],
             clauses=pending["clauses"],
             line_ids=pending["line_ids"],
+            policy_version_override=payout_ver,
         )
         return {
             "status": "handled",
@@ -1081,31 +1376,63 @@ class HaldenTrailApp:
         request_id: str,
         ticket_id: str,
         order_id: str,
+        customer: str = "",
         outcome_kind: str,
         payout_cents: int,
+        shipping_refund_cents: int = 0,
+        shipping_line_id: str = "",
         free_label: bool,
         reply_text: str,
         clauses: list[str],
         line_ids: list[str],
+        policy_version_override: str | None = None,
     ) -> None:
-        payout_key = f"payout:{self.product_id}:{ticket_id}:{self.policy.version}"
+        ver = policy_version_override or self.policy.version
+        payout_key = f"payout:{self.product_id}:{ticket_id}:{ver}"
         amount_dollars = float(Decimal(payout_cents) / Decimal(100))
-        tool = "payments_refund" if outcome_kind == "refund" else "payments_credit"
+
+        if outcome_kind == "refund":
+            tool = "payments_refund_line" if "payments_refund_line" in self._tool_schemas else "payments_refund"
+        else:
+            tool = "payments_credit_line" if "payments_credit_line" in self._tool_schemas else "payments_credit"
 
         # If payout already confirmed completed in SQLite, do not hit payments again.
-        # If a prior attempt timed out after hitting the wire, we retry with the exact same
-        # deterministic idempotency_key so the payment service guarantees zero duplicate charge.
         if self.db.get_business_operation(payout_key) is None:
-            await self.call_service(
-                tool,
-                {
-                    "order_id": order_id,
-                    "line_ids": line_ids,
-                    "amount_cents": payout_cents,
-                    "amount": amount_dollars,
-                    "idempotency_key": payout_key,
-                },
-            )
+            if tool.endswith("_line"):
+                item_amount = payout_cents - shipping_refund_cents if (shipping_refund_cents > 0 and shipping_line_id) else payout_cents
+                if item_amount > 0:
+                    args: dict[str, Any] = {
+                        "order_id": order_id,
+                        "line_id": line_ids[0] if line_ids else "",
+                        "amount": item_amount,
+                        "reason": f"Halden policy {', '.join(clauses)} for ticket {ticket_id}",
+                        "idempotency_key": payout_key,
+                    }
+                    if tool == "payments_credit_line":
+                        args["customer"] = customer
+                    await self.call_service(tool, args)
+                if shipping_refund_cents > 0 and shipping_line_id:
+                    ship_args: dict[str, Any] = {
+                        "order_id": order_id,
+                        "line_id": shipping_line_id,
+                        "amount": shipping_refund_cents,
+                        "reason": f"Halden policy R5 shipping refund for ticket {ticket_id}",
+                        "idempotency_key": f"{payout_key}:ship",
+                    }
+                    if tool == "payments_credit_line":
+                        ship_args["customer"] = customer
+                    await self.call_service(tool, ship_args)
+            else:
+                await self.call_service(
+                    tool,
+                    {
+                        "order_id": order_id,
+                        "line_ids": line_ids,
+                        "amount_cents": payout_cents,
+                        "amount": amount_dollars,
+                        "idempotency_key": payout_key,
+                    },
+                )
             self.db.claim_business_operation(
                 idempotency_key=payout_key,
                 product_id=self.product_id,
@@ -1114,15 +1441,13 @@ class HaldenTrailApp:
                 response={"payout_cents": payout_cents, "outcome": outcome_kind},
             )
 
-        label_key = f"label:{self.product_id}:{ticket_id}:{self.policy.version}"
+        label_key = f"label:{self.product_id}:{ticket_id}:{ver}"
         if self.db.get_business_operation(label_key) is None:
-            await self.call_service(
-                "payments_label",
-                {
-                    "order_id": order_id,
-                    "free": free_label,
-                    "idempotency_key": label_key,
-                },
+            await self._issue_label(
+                order_id,
+                free_label,
+                line_ids[0] if line_ids else "",
+                label_key,
             )
             self.db.claim_business_operation(
                 idempotency_key=label_key,
@@ -1132,14 +1457,10 @@ class HaldenTrailApp:
                 response={"free": free_label},
             )
 
-        reply_key = f"payout_reply:{self.product_id}:{ticket_id}:{self.policy.version}"
+        reply_key = f"payout_reply:{self.product_id}:{ticket_id}:{ver}"
         if self.db.get_business_operation(reply_key) is None:
-            await self.call_service(
-                "helpdesk_reply", {"ticket_id": ticket_id, "message": reply_text}
-            )
-            await self.call_service(
-                "helpdesk_set_status", {"ticket_id": ticket_id, "status": "solved"}
-            )
+            await self._send_reply(ticket_id, reply_text, f"{reply_key}:reply")
+            await self._set_status(ticket_id, "solved", f"{reply_key}:status")
             self.db.claim_business_operation(
                 idempotency_key=reply_key,
                 product_id=self.product_id,
