@@ -23,6 +23,19 @@ class RelayClient:
         self.relay_url = relay_url
         self.relay_key = relay_key
         self._rpc_id = 0
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], *, timeout_seconds: float = 35.0
@@ -39,18 +52,18 @@ class RelayClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            resp = await client.post(self.relay_url, headers=headers, json=payload)
-            resp.raise_for_status()
-            ctype = resp.headers.get("content-type", "")
-            if "text/event-stream" in ctype:
-                body: dict[str, Any] = {}
-                for line in reversed(resp.text.splitlines()):
-                    if line.startswith("data:") and line[5:].strip():
-                        body = json.loads(line[5:].strip())
-                        break
-            else:
-                body = resp.json()
+        client = self._get_client()
+        resp = await client.post(self.relay_url, headers=headers, json=payload, timeout=timeout_seconds)
+        resp.raise_for_status()
+        ctype = resp.headers.get("content-type", "")
+        if "text/event-stream" in ctype:
+            body: dict[str, Any] = {}
+            for line in reversed(resp.text.splitlines()):
+                if line.startswith("data:") and line[5:].strip():
+                    body = json.loads(line[5:].strip())
+                    break
+        else:
+            body = resp.json()
         if isinstance(body, dict) and "error" in body:
             raise RuntimeError(f"Relay RPC error: {body['error']}")
         res = body.get("result", body) if isinstance(body, dict) else {}
@@ -164,27 +177,31 @@ async def run_relay_loop(
     """Long-poll Sim Hours Relay inbox until stop_event is set."""
     client = RelayClient(relay_url, relay_key)
     in_flight: set[asyncio.Task[None]] = set()
-    while not stop_event.is_set():
-        try:
-            res = await client.call_tool("endpoint_inbox_next", {"wait_s": 20}, timeout_seconds=30.0)
-            item = res.get("item") if isinstance(res, dict) else None
-            if isinstance(item, dict):
-                t = asyncio.create_task(
-                    handle_relay_item(
-                        client=client,
-                        item=item,
-                        invoke_tool=invoke_tool,
-                        invoke_webhook=invoke_webhook,
-                        harness_version=harness_version,
+    try:
+        while not stop_event.is_set():
+            try:
+                res = await client.call_tool("endpoint_inbox_next", {"wait_s": 20}, timeout_seconds=30.0)
+                item = res.get("item") if isinstance(res, dict) else None
+                if isinstance(item, dict):
+                    t = asyncio.create_task(
+                        handle_relay_item(
+                            client=client,
+                            item=item,
+                            invoke_tool=invoke_tool,
+                            invoke_webhook=invoke_webhook,
+                            harness_version=harness_version,
+                        )
                     )
-                )
-                in_flight.add(t)
-                t.add_done_callback(in_flight.discard)
-                continue
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            logger.warning("Relay poll error: %s", exc)
-            await asyncio.sleep(1.0)
-    for t in list(in_flight):
-        t.cancel()
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                    continue
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Relay poll error: %s", exc)
+                await client.aclose()
+                await asyncio.sleep(1.0)
+    finally:
+        for t in list(in_flight):
+            t.cancel()
+        await client.aclose()

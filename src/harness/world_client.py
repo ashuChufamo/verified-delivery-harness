@@ -84,6 +84,15 @@ class WorldClient:
         self._tool_names: set[str] | None = None
         self._ask_tool: str | None = None
         self.last_retry_count = 0
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self, timeout_seconds: float) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=timeout_seconds,
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+        return self._http_client
 
     @classmethod
     def _sanitize_trace_value(cls, val: Any, *, field_name: str = "") -> Any:
@@ -209,73 +218,76 @@ class WorldClient:
 
         started = time.perf_counter()
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            for attempt in range(1, max_attempts + 1):
-                self.last_retry_count = attempt - 1
-                try:
-                    resp = await client.post(self.mcp_url, headers=headers, json=rpc_payload)
-                    if resp.status_code in {400, 401, 403, 404, 422}:
-                        raise NonRetryableWorldError(
-                            f"Permanent HTTP {resp.status_code} calling {label}",
-                            tool_name=label,
-                            retry_count=attempt - 1,
-                        )
-                    if resp.status_code in {429, 502, 503, 504}:
+        client = self._get_http_client(timeout_seconds)
+        for attempt in range(1, max_attempts + 1):
+            self.last_retry_count = attempt - 1
+            try:
+                resp = await client.post(self.mcp_url, headers=headers, json=rpc_payload, timeout=timeout_seconds)
+                if resp.status_code in {400, 401, 403, 404, 422}:
+                    raise NonRetryableWorldError(
+                        f"Permanent HTTP {resp.status_code} calling {label}",
+                        tool_name=label,
+                        retry_count=attempt - 1,
+                    )
+                if resp.status_code in {429, 502, 503, 504}:
+                    raise WorldClientError(
+                        f"Transient HTTP {resp.status_code} from {label}",
+                        tool_name=label,
+                        retry_count=attempt - 1,
+                        retryable=True,
+                    )
+                resp.raise_for_status()
+                if not (resp.text or "").strip():
+                    raise WorldClientError(
+                        f"Empty HTTP response body from {label}",
+                        tool_name=label,
+                        retry_count=attempt - 1,
+                        retryable=True,
+                    )
+                data = self._parse_mcp_response(resp, tool_name=label, retry_count=attempt - 1)
+                if isinstance(data, dict) and data.get("isError"):
+                    text_err = self._extract_text(data)
+                    if self._is_transient_message(text_err):
                         raise WorldClientError(
-                            f"Transient HTTP {resp.status_code} from {label}",
+                            f"Transient tool error in {label}: {text_err}",
                             tool_name=label,
                             retry_count=attempt - 1,
                             retryable=True,
                         )
-                    resp.raise_for_status()
-                    if not (resp.text or "").strip():
-                        raise WorldClientError(
-                            f"Empty HTTP response body from {label}",
-                            tool_name=label,
-                            retry_count=attempt - 1,
-                            retryable=True,
-                        )
-                    data = self._parse_mcp_response(resp, tool_name=label, retry_count=attempt - 1)
-                    if isinstance(data, dict) and data.get("isError"):
-                        text_err = self._extract_text(data)
-                        if self._is_transient_message(text_err):
-                            raise WorldClientError(
-                                f"Transient tool error in {label}: {text_err}",
-                                tool_name=label,
-                                retry_count=attempt - 1,
-                                retryable=True,
-                            )
-                        raise NonRetryableWorldError(
-                            f"Tool {label} returned error: {text_err}",
-                            tool_name=label,
-                            retry_count=attempt - 1,
-                        )
-                    if expect_tool_envelope:
-                        return self._unwrap_result(data, tool_name=label, retry_count=attempt - 1)
-                    return data
-                except NonRetryableWorldError:
-                    raise
-                except (httpx.TimeoutException, httpx.TransportError, WorldClientError) as exc:
-                    if isinstance(exc, WorldClientError):
-                        last_err = WorldClientError(
-                            str(exc), tool_name=label, retry_count=attempt - 1, retryable=True
-                        )
-                    else:
-                        last_err = WorldClientError(
-                            f"{type(exc).__name__} calling {label}: {exc}",
-                            tool_name=label,
-                            retry_count=attempt - 1,
-                            retryable=True,
-                        )
-                    if attempt == max_attempts:
+                    raise NonRetryableWorldError(
+                        f"Tool {label} returned error: {text_err}",
+                        tool_name=label,
+                        retry_count=attempt - 1,
+                    )
+                if expect_tool_envelope:
+                    return self._unwrap_result(data, tool_name=label, retry_count=attempt - 1)
+                return data
+            except NonRetryableWorldError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, WorldClientError) as exc:
+                if isinstance(exc, WorldClientError):
+                    last_err = WorldClientError(
+                        str(exc), tool_name=label, retry_count=attempt - 1, retryable=True
+                    )
+                else:
+                    if isinstance(exc, httpx.TransportError):
+                        self._http_client = None
+                        client = self._get_http_client(timeout_seconds)
+                    last_err = WorldClientError(
+                        f"{type(exc).__name__} calling {label}: {exc}",
+                        tool_name=label,
+                        retry_count=attempt - 1,
+                        retryable=True,
+                    )
+                if attempt == max_attempts:
+                    break
+                delay = min(0.25 * (2 ** (attempt - 1)), 2.0)
+                if deadline_seconds is not None:
+                    remaining = deadline_seconds - (time.perf_counter() - started)
+                    if remaining <= 0.05:
                         break
-                    delay = min(0.25 * (2 ** (attempt - 1)), 2.0)
-                    if deadline_seconds is not None:
-                        remaining = deadline_seconds - (time.perf_counter() - started)
-                        if remaining <= 0.05:
-                            break
-                        delay = min(delay, max(0.01, remaining - 0.05))
-                    await asyncio.sleep(delay)
+                    delay = min(delay, max(0.01, remaining - 0.05))
+                await asyncio.sleep(delay)
 
         assert last_err is not None
         if isinstance(last_err, WorldClientError):
