@@ -14,14 +14,38 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Awaitable, Callable, Literal
 
 from harness.db import HarnessDB
-
-
-def to_cents(amount: int | float | str | Decimal) -> int:
-    """Convert dollar float/str/Decimal into exact integer cents."""
-    if isinstance(amount, int) and not isinstance(amount, bool):
-        return amount * 100
-    d = Decimal(str(amount))
-    return int((d * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+try:
+    from harness.schema_compat import (
+        LiveSchemaValidationError,
+        ToolSchemaRegistry,
+        first_present,
+        line_already_refunded_cents,
+        line_paid_cents,
+        normalize_order_payload,
+        normalize_orders_list,
+        normalize_returns_count,
+        normalize_ticket_payload,
+        normalize_webhook_event,
+        part_list_price_cents,
+        parse_virtual_date_safe,
+        to_cents,
+    )
+except ImportError:  # pragma: no cover - standalone generated product repo
+    from schema_compat import (  # type: ignore[no-redef]
+        LiveSchemaValidationError,
+        ToolSchemaRegistry,
+        first_present,
+        line_already_refunded_cents,
+        line_paid_cents,
+        normalize_order_payload,
+        normalize_orders_list,
+        normalize_returns_count,
+        normalize_ticket_payload,
+        normalize_webhook_event,
+        part_list_price_cents,
+        parse_virtual_date_safe,
+        to_cents,
+    )
 
 
 def format_usd(cents: int) -> str:
@@ -155,7 +179,11 @@ def extract_customer_signals(
     lower = text.lower()
     inj_detected = any(re.search(pat, lower) for pat in INJECTION_PATTERNS)
 
-    order_match = re.search(r"\b(ORD[-_]?[A-Z0-9]+|#[0-9]{4,})\b", text, re.IGNORECASE)
+    order_match = re.search(
+        r"\b((?:HO|ORD)[-_][A-Z0-9]+|(?:HO|ORD)[0-9]{2,}|#[0-9]{3,}|[A-Z]{2,5}[-_][0-9]{2,})\b",
+        text,
+        re.IGNORECASE,
+    )
     mentioned_order = order_match.group(1).lstrip("#") if order_match else None
 
     injury_or_safety = any(
@@ -304,36 +332,10 @@ def _is_minor_unit_line(line: dict[str, Any]) -> bool:
     return "paid" in line or "remaining" in line or "refunded" in line
 
 
-def _line_paid_cents(line: dict[str, Any]) -> int:
-    if "price_paid_cents" in line:
-        return int(line["price_paid_cents"])
-    if "paid" in line:
-        return int(line["paid"])
-    return to_cents(line["price_paid"])
-
-
-def _line_already_refunded_cents(line: dict[str, Any]) -> int:
-    if "already_refunded_cents" in line:
-        return int(line["already_refunded_cents"])
-    if "remaining" in line and "paid" in line:
-        return max(0, int(line["paid"]) - int(line["remaining"]))
-    if "refunded" in line or "credited" in line:
-        return int(line.get("refunded", 0)) + int(line.get("credited", 0))
-    return to_cents(line.get("already_refunded", 0))
-
-
-def _part_list_price_cents(part: dict[str, Any], minor_unit: bool) -> int:
-    if "list_price_cents" in part:
-        return int(part["list_price_cents"])
-    if minor_unit:
-        return int(part["list_price"])
-    return to_cents(part["list_price"])
-
-
 def _order_shipping_cents(order: dict[str, Any]) -> int:
-    if "shipping_fee_cents" in order:
+    if "shipping_fee_cents" in order and order["shipping_fee_cents"] is not None:
         return int(order["shipping_fee_cents"])
-    if "shipping_cents" in order:
+    if "shipping_cents" in order and order["shipping_cents"] is not None:
         return int(order["shipping_cents"])
     if "shipping" in order and order["shipping"] is not None:
         sh = order["shipping"]
@@ -343,57 +345,12 @@ def _order_shipping_cents(order: dict[str, Any]) -> int:
     return to_cents(order.get("shipping_fee", 0))
 
 
-def _first_present(obj: dict[str, Any], *keys: str, default: Any = None) -> Any:
-    for k in keys:
-        if k in obj and obj[k] is not None and obj[k] != "":
-            return obj[k]
-    return default
-
-
-def _normalize_order(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    order = raw.get("order") if isinstance(raw.get("order"), dict) else raw
-    if not order:
-        return None
-    norm = dict(order)
-    if "delivery_date" not in norm and "delivered_at" in norm:
-        norm["delivery_date"] = norm["delivered_at"]
-    if "lines" not in norm and isinstance(norm.get("items"), list):
-        norm["lines"] = norm["items"]
-    if "gift" not in norm and "is_gift" in norm:
-        norm["gift"] = norm["is_gift"]
-    if "open_dispute" not in norm and "has_open_dispute" in norm:
-        norm["open_dispute"] = norm["has_open_dispute"]
-    if "customer_email" not in norm:
-        for k in ("email", "customer"):
-            if norm.get(k):
-                norm["customer_email"] = norm[k]
-                break
-    raw_lines = list(norm.get("lines") or [])
-    non_ship_lines: list[dict[str, Any]] = []
-    derived_ship = 0
-    derived_ship_line_id = str(norm.get("shipping_line_id") or "")
-    for idx, ln in enumerate(raw_lines):
-        if not isinstance(ln, dict):
-            continue
-        item = dict(ln)
-        if "line_id" not in item and "id" in item:
-            item["line_id"] = item["id"]
-        ltype = str(item.get("kind") or item.get("type") or item.get("line_type") or "").lower()
-        is_ship_line = ltype == "shipping" or str(item.get("sku") or item.get("line_id") or "").lower() in {"shipping", "ship"}
-        if is_ship_line:
-            derived_ship += _line_paid_cents(item)
-            if not derived_ship_line_id and item.get("line_id"):
-                derived_ship_line_id = str(item["line_id"])
-        else:
-            non_ship_lines.append(item)
-    norm["lines"] = non_ship_lines
-    if derived_ship_line_id:
-        norm["shipping_line_id"] = derived_ship_line_id
-    if derived_ship > 0 and "shipping_fee_cents" not in norm and "shipping_cents" not in norm and "shipping_fee" not in norm and "shipping" not in norm:
-        norm["shipping_fee_cents"] = derived_ship
-    return norm
+def _normalize_order(raw: Any, *, require_delivery_date: bool = False, require_monetary: bool = False) -> dict[str, Any] | None:
+    return normalize_order_payload(
+        raw,
+        require_delivery_date=require_delivery_date,
+        require_monetary=require_monetary,
+    )
 
 
 def evaluate_halden_trail(
@@ -408,6 +365,10 @@ def evaluate_halden_trail(
     replacement_in_stock: bool = True,
 ) -> PolicyDecision:
     """Pure deterministic policy evaluator for Halden Trail R1-R12 + Change Order."""
+    # Normalize raw order (handles live keys: delivered_on, dispute_open, id, dict lines, parts)
+    if order is not None:
+        order = normalize_order_payload(order, require_delivery_date=False, require_monetary=False)
+
     # R9: Identification check
     if order is None:
         return PolicyDecision(
@@ -420,7 +381,7 @@ def evaluate_halden_trail(
             clauses=["R9"],
             reply_text=(
                 "Please reply with your order number or the email address used for the order "
-                "so we can review your return (R9).\n\nHalden Trail Support"
+                f"so we can review your return (R9).\n\n{policy.reply_signature}"
             ),
             helpdesk_status="waiting_on_customer",
             reason="No matching order number or customer email",
@@ -448,17 +409,31 @@ def evaluate_halden_trail(
             clauses=["R11"],
             reply_text=(
                 "I have escalated your request to a support specialist for review (R11).\n\n"
-                "Halden Trail Support"
+                f"{policy.reply_signature}"
             ),
             helpdesk_status="with_person",
             reason="; ".join(r11_reasons),
         )
 
-    delivery_date = parse_virtual_date(str(order["delivery_date"]))
+    raw_delivery = order.get("delivery_date")
+    delivery_date_parsed = parse_virtual_date_safe(raw_delivery)
+    if delivery_date_parsed is None:
+        raise LiveSchemaValidationError(
+            "payments_get_order",
+            "delivery_date",
+            f"Missing or invalid delivered_on/delivery_date on order {order.get('order_id')!r}: {raw_delivery!r}",
+        )
+    delivery_date = delivery_date_parsed
     now_date = parse_virtual_date(virtual_now)
     days = (now_date - delivery_date).days
 
     all_lines: list[dict[str, Any]] = list(order.get("lines", []))
+    if not all_lines:
+        raise LiveSchemaValidationError(
+            "payments_get_order",
+            "lines",
+            f"Order {order.get('order_id')!r} has no returnable line items",
+        )
     if returned_line_ids:
         target_lines = [ln for ln in all_lines if str(ln.get("line_id")) in set(returned_line_ids)]
     else:
@@ -474,11 +449,11 @@ def evaluate_halden_trail(
     kit_parts_selected = returned_kit_parts or signals.returned_kit_part_names
 
     for line in target_lines:
-        paid_cents = _line_paid_cents(line)
-        already_cents = _line_already_refunded_cents(line)
+        paid_cents = line_paid_cents(line)
+        already_cents = line_already_refunded_cents(line)
         remaining_cap = max(0, paid_cents - already_cents)
 
-        kit_parts = line.get("kit_parts") or []
+        kit_parts = line.get("kit_parts") or line.get("parts") or []
         line_selected = kit_parts_selected
         if kit_parts and not line_selected and signals.raw_text:
             low_raw = signals.raw_text.lower()
@@ -490,10 +465,10 @@ def evaluate_halden_trail(
 
         if kit_parts and line_selected:
             is_minor = _is_minor_unit_line(line)
-            sum_list = sum(_part_list_price_cents(p, is_minor) for p in kit_parts)
+            sum_list = sum(part_list_price_cents(p, is_minor) for p in kit_parts)
             selected_set = {s.lower() for s in line_selected}
             matched_list = sum(
-                _part_list_price_cents(p, is_minor)
+                part_list_price_cents(p, is_minor)
                 for p in kit_parts
                 if str(p["name"]).lower() in selected_set
             )
@@ -537,7 +512,7 @@ def evaluate_halden_trail(
                 clauses=clauses,
                 reply_text=(
                     "We are sending a free replacement with a prepaid return label for the defective item "
-                    f"({', '.join(clauses)}).\n\nHalden Trail Support"
+                    f"({', '.join(clauses)}).\n\n{policy.reply_signature}"
                 ),
                 helpdesk_status="solved",
                 reason="Defective within 1 year; replacement in stock",
@@ -560,7 +535,7 @@ def evaluate_halden_trail(
                 clauses=clauses,
                 reply_text=(
                     f"A replacement is unavailable; we have issued {format_usd(payout)} in store credit "
-                    f"with a free return label ({', '.join(clauses)}).\n\nHalden Trail Support"
+                    f"with a free return label ({', '.join(clauses)}).\n\n{policy.reply_signature}"
                 ),
                 helpdesk_status="solved",
                 reason="Defective gift without replacement -> store credit + shipping",
@@ -580,7 +555,7 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 f"We have issued a full refund of {format_usd(payout)} (including shipping) with a free "
-                f"return label ({', '.join(clauses)}).\n\nHalden Trail Support"
+                f"return label ({', '.join(clauses)}).\n\n{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason="Defective within 1 year; replacement declined or out of stock",
@@ -600,7 +575,7 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 "Final-sale items cannot be returned unless defective (R4).\n\n"
-                "Halden Trail Support"
+                f"{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason="Final sale non-defective",
@@ -620,7 +595,7 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 "Items returned after 60 days from delivery are not eligible for return unless defective (R2).\n\n"
-                "Halden Trail Support"
+                f"{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason=f"Day {days} exceeds 60-day return window",
@@ -650,7 +625,7 @@ def evaluate_halden_trail(
                 clauses=clauses,
                 reply_text=(
                     "Only unused items in original condition are eligible for return under R1.\n\n"
-                    "Halden Trail Support"
+                    f"{policy.reply_signature}"
                 ),
                 helpdesk_status="solved",
                 reason="Item used/worn and not defective",
@@ -676,7 +651,7 @@ def evaluate_halden_trail(
                 reply_text=(
                     f"Gift returns receive store credit: {format_usd(payout)} "
                     f"({'free label' if company_err else 'after $8 return label fee'}; "
-                    f"{', '.join(clauses)}).\n\nHalden Trail Support"
+                    f"{', '.join(clauses)}).\n\n{policy.reply_signature}"
                 ),
                 helpdesk_status="solved",
                 reason="Gift recipient store credit within return window",
@@ -697,7 +672,7 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 f"Your return is approved for a refund of {format_usd(payout)} to your original payment method "
-                f"({', '.join(clauses)}).\n\nHalden Trail Support"
+                f"({', '.join(clauses)}).\n\n{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason=f"Within {refund_window}-day return window (day {days})",
@@ -717,7 +692,7 @@ def evaluate_halden_trail(
             clauses=clauses,
             reply_text=(
                 "Late returns must be unused and in original condition (R2).\n\n"
-                "Halden Trail Support"
+                f"{policy.reply_signature}"
             ),
             helpdesk_status="solved",
             reason="Late return not unused",
@@ -731,7 +706,7 @@ def evaluate_halden_trail(
     if policy.late_credit_bonus_pct > 0:
         promo_bonus = round_half_up_ratio(principal_cents, policy.late_credit_bonus_pct, 100)
         if not policy.promo_bonus_separate_from_principal_cap:
-            max_bonus = max(0, sum(max(0, _line_paid_cents(ln) - _line_already_refunded_cents(ln)) for ln in target_lines) - principal_cents)
+            max_bonus = max(0, sum(max(0, line_paid_cents(ln) - line_already_refunded_cents(ln)) for ln in target_lines) - principal_cents)
             promo_bonus = min(promo_bonus, max_bonus)
     credit_cents = principal_cents + promo_bonus
 
@@ -820,21 +795,18 @@ class HaldenTrailApp:
             else PolicyConfig.for_version(policy_version)
         )
         self.call_service = call_service
-        self._tool_schemas: dict[str, dict[str, Any]] = {}
-        for iface in self.mold.get("service_interfaces", []) or []:
-            if isinstance(iface, dict) and iface.get("name"):
-                schema = iface.get("inputSchema") or iface.get("input_schema") or {}
-                if isinstance(schema, dict):
-                    self._tool_schemas[str(iface["name"])] = schema
+        self.schemas = ToolSchemaRegistry(self.mold.get("service_interfaces", []) or [])
+
+    @property
+    def _tool_schemas(self) -> dict[str, dict[str, Any]]:
+        return self.schemas._schemas
+
+    @_tool_schemas.setter
+    def _tool_schemas(self, value: dict[str, dict[str, Any]]) -> None:
+        self.schemas._schemas = dict(value or {})
 
     def _tool_props(self, tool_name: str) -> tuple[set[str], bool]:
-        schema = self._tool_schemas.get(tool_name)
-        if not isinstance(schema, dict):
-            return set(), False
-        props = schema.get("properties")
-        if not isinstance(props, dict):
-            return set(), False
-        strict = schema.get("additionalProperties") is False
+        props, _, strict = self.schemas.tool_meta(tool_name)
         return set(props.keys()), strict
 
     async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -847,6 +819,8 @@ class HaldenTrailApp:
             return await self._handle_ticket(request_id, virtual_now, payload)
         if kind == "approval.decided":
             return await self._handle_approval_decided(request_id, payload)
+        if kind == "refund.settled":
+            return await self._handle_refund_settled(request_id, payload)
         if kind.startswith("schedule."):
             return {
                 "status": "handled",
@@ -858,92 +832,58 @@ class HaldenTrailApp:
         }
 
     async def _send_reply(self, ticket_id: str, text: str, ikey: str) -> Any:
-        props, _ = self._tool_props("helpdesk_reply")
-        if "text" in props and "message" not in props:
-            args: dict[str, Any] = {"ticket_id": ticket_id, "text": text, "idempotency_key": ikey}
-        else:
-            args = {"ticket_id": ticket_id, "message": text}
-            if "idempotency_key" in props:
-                args["idempotency_key"] = ikey
-        return await self.call_service("helpdesk_reply", args)
+        tool, args = self.schemas.build_reply_args(ticket_id=ticket_id, text=text, idempotency_key=ikey)
+        return await self.call_service(tool, args)
 
     async def _send_note(self, ticket_id: str, text: str, ikey: str) -> Any:
-        props, _ = self._tool_props("helpdesk_note")
-        if "text" in props and "message" not in props and "note" not in props:
-            args: dict[str, Any] = {"ticket_id": ticket_id, "text": text, "idempotency_key": ikey}
-        else:
-            args = {"ticket_id": ticket_id, "note": text}
-            if "idempotency_key" in props:
-                args["idempotency_key"] = ikey
-        return await self.call_service("helpdesk_note", args)
+        tool, args = self.schemas.build_note_args(ticket_id=ticket_id, text=text, idempotency_key=ikey)
+        return await self.call_service(tool, args)
 
     async def _set_status(self, ticket_id: str, status: str, ikey: str) -> Any:
-        tool_name = (
-            "helpdesk_set_ticket_status"
-            if "helpdesk_set_ticket_status" in self._tool_schemas
-            else "helpdesk_set_status"
-        )
-        props, _ = self._tool_props(tool_name)
-        schema = self._tool_schemas.get(tool_name) or {}
-        st_schema = (schema.get("properties") or {}).get("status") if isinstance(schema.get("properties"), dict) else {}
-        allowed_statuses = st_schema.get("enum") if isinstance(st_schema, dict) else None
-        resolved_status = status
-        if isinstance(allowed_statuses, list) and status not in allowed_statuses:
-            if status in {"waiting_on_customer", "with_person"} and "pending" in allowed_statuses:
-                resolved_status = "pending"
-            elif "open" in allowed_statuses:
-                resolved_status = "open"
-            elif allowed_statuses:
-                resolved_status = str(allowed_statuses[0])
-        args: dict[str, Any] = {"ticket_id": ticket_id, "status": resolved_status}
-        if "idempotency_key" in props or tool_name == "helpdesk_set_ticket_status":
-            args["idempotency_key"] = ikey
-        return await self.call_service(tool_name, args)
+        tool, args = self.schemas.build_status_args(ticket_id=ticket_id, status=status, idempotency_key=ikey)
+        return await self.call_service(tool, args)
 
     async def _issue_label(
         self, order_id: str, free: bool, line_id: str, ikey: str
     ) -> Any:
-        props, _ = self._tool_props("payments_label")
-        args: dict[str, Any] = {"order_id": order_id, "free": free, "idempotency_key": ikey}
-        if "line_id" in props and line_id:
-            args["line_id"] = line_id
-        return await self.call_service("payments_label", args)
+        tool, args = self.schemas.build_label_args(
+            order_id=order_id, free=free, line_id=line_id, idempotency_key=ikey
+        )
+        return await self.call_service(tool, args)
 
     async def _handle_ticket(
         self, request_id: str, virtual_now: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        ticket_id = str(payload.get("ticket_id") or payload.get("id") or request_id)
-        ticket_raw = await self.call_service("helpdesk_get_ticket", {"ticket_id": ticket_id})
-        top = ticket_raw if isinstance(ticket_raw, dict) else {}
-        nested = top.get("ticket") if isinstance(top.get("ticket"), dict) else {}
+        raw_tid = str(payload.get("ticket_id") or payload.get("id") or request_id)
+        ticket_raw = await self.call_service("helpdesk_get_ticket", {"ticket_id": raw_tid})
+        ticket = normalize_ticket_payload(ticket_raw, fallback_payload=payload, request_id=request_id)
+        ticket_id = ticket["ticket_id"]
+        body = ticket["body"]
+        customer_id = ticket["customer"]
+        customer_email = ticket["customer_email"]
+        order_id = ticket["order_id"]
 
-        # Crucial Halden Trail live convention: top-level `text` holds customer message while `ticket.text` may be empty
-        body_val = _first_present(
-            top, "text", "message", "body", "description", "customer_message"
-        ) or _first_present(
-            nested, "text", "message", "body", "description", "customer_message"
-        )
-        if not body_val:
-            msgs = top.get("messages") or nested.get("messages")
-            if isinstance(msgs, list) and msgs:
-                last_msg = msgs[-1]
-                body_val = (
-                    last_msg.get("text") or last_msg.get("body")
-                    if isinstance(last_msg, dict)
-                    else str(last_msg)
+        # Merged ticket takes no reply (avoids `ticket_merged` error on live helpdesk)
+        if ticket.get("merged_into"):
+            target_tid = ticket["merged_into"]
+            merge_key = f"merged:{self.product_id}:{ticket_id}:{self.policy.version}"
+            if self.db.get_business_operation(merge_key) is None:
+                await self._send_note(
+                    ticket_id,
+                    f"Ticket merged into {target_tid}; skipping duplicate customer reply.",
+                    f"{merge_key}:note",
                 )
-        body = str(body_val or payload.get("message") or payload.get("body") or payload.get("text") or "")
-        customer_email = str(
-            _first_present(top, "customer_email", "email", "customer")
-            or _first_present(nested, "customer_email", "email", "customer")
-            or _first_present(payload, "customer_email", "email", "customer")
-            or ""
-        )
-        order_id = (
-            _first_present(top, "order_id")
-            or _first_present(nested, "order_id")
-            or _first_present(payload, "order_id")
-        )
+                self.db.claim_business_operation(
+                    idempotency_key=merge_key,
+                    product_id=self.product_id,
+                    operation="merged_ticket",
+                    request_id=request_id,
+                    response={"merged_into": target_tid},
+                )
+            return {
+                "status": "handled",
+                "summary": f"Merged ticket {ticket_id} (-> {target_tid}) noted without reply",
+            }
 
         prelim_signals = extract_customer_signals(body)
         lookup_order_id = order_id or prelim_signals.mentioned_order_id
@@ -953,19 +893,17 @@ class HaldenTrailApp:
             try:
                 order_raw = await self.call_service("payments_get_order", {"order_id": lookup_order_id})
                 order = _normalize_order(order_raw)
-            except Exception:
+            except Exception as exc:
+                if "not_found" not in str(exc).lower() and "404" not in str(exc).lower():
+                    # Re-raise validation/transient errors unless genuinely non-existent order
+                    if isinstance(exc, LiveSchemaValidationError):
+                        raise
                 order = None
 
-        if order is None and customer_email:
-            find_props, _ = self._tool_props("payments_find_orders")
-            if "query" in find_props:
-                search_args = {"query": customer_email}
-            elif "customer_email" in find_props and "email" not in find_props:
-                search_args = {"customer_email": customer_email}
-            else:
-                search_args = {"email": customer_email}
-            found = await self.call_service("payments_find_orders", search_args)
-            orders_list = found if isinstance(found, list) else found.get("orders", [])
+        if order is None and (customer_email or customer_id):
+            find_tool, search_args = self.schemas.build_find_orders_args(customer_email or customer_id)
+            found = await self.call_service(find_tool, search_args)
+            orders_list = normalize_orders_list(found)
 
             async def _hydrate(cand: Any) -> dict[str, Any] | None:
                 if isinstance(cand, str):
@@ -987,7 +925,7 @@ class HaldenTrailApp:
                 order = await _hydrate(orders_list[0])
             elif len(orders_list) > 1 and prelim_signals.mentioned_order_id:
                 for cand in orders_list:
-                    cid = cand if isinstance(cand, str) else cand.get("order_id") or cand.get("id")
+                    cid = cand if isinstance(cand, str) else first_present(cand, "order_id", "id")
                     if cid == prelim_signals.mentioned_order_id:
                         order = await _hydrate(cand)
                         break
@@ -995,35 +933,23 @@ class HaldenTrailApp:
         kit_names: list[str] = []
         if order:
             for ln in order.get("lines", []):
-                for kp in ln.get("kit_parts", []):
+                for kp in (ln.get("kit_parts") or ln.get("parts") or []):
                     kit_names.append(str(kp["name"]))
 
         signals = extract_customer_signals(body, kit_part_names=kit_names)
         returns_90d = 0
-        cust_lookup = (
-            _first_present(order, "customer", "customer_id", "customer_email")
-            if order
-            else customer_email
-        )
-        if order and cust_lookup:
-            ret_props, ret_strict = self._tool_props("helpdesk_customer_returns")
-            if "customer" in ret_props:
-                ret_args: dict[str, Any] = {"customer": cust_lookup, "days": 90}
-            else:
-                ret_args = {
-                    ("email" if "email" in ret_props and "customer_email" not in ret_props else "customer_email"): cust_lookup,
-                    "days": 90,
-                }
-            if not ret_props or not ret_strict or "virtual_now" in ret_props:
-                ret_args["virtual_now"] = virtual_now
-            ret = await self.call_service("helpdesk_customer_returns", ret_args)
-            if isinstance(ret, dict):
-                if isinstance(ret.get("returns"), list):
-                    returns_90d = len(ret["returns"])
-                else:
-                    returns_90d = int(ret.get("count") or ret.get("returns_count") or ret.get("returns") or 0)
-            else:
-                returns_90d = int(ret)
+        cust_for_returns = (
+            first_present(order, "customer", "customer_id", "customer_email") if order else ""
+        ) or customer_id or customer_email
+        if order and cust_for_returns:
+            ret_tool, ret_args = self.schemas.build_customer_returns_args(
+                customer=str(customer_id or cust_for_returns),
+                customer_email=str(customer_email or cust_for_returns),
+                days=90,
+                virtual_now=virtual_now,
+            )
+            ret = await self.call_service(ret_tool, ret_args)
+            returns_90d = normalize_returns_count(ret)
 
         # Check replacement stock when defect applies
         rep_in_stock = True
@@ -1061,18 +987,14 @@ class HaldenTrailApp:
                 response={"status": "pending"},
             )
             if claimed:
-                rep_props, _ = self._tool_props("payments_replacement")
-                rep_args: dict[str, Any] = {
-                    "order_id": order["order_id"],
-                    "idempotency_key": rep_key,
-                }
-                if "line_id" in rep_props and "line_ids" not in rep_props:
-                    rep_args["line_id"] = decision.line_ids[0] if decision.line_ids else ""
-                else:
-                    rep_args["line_ids"] = decision.line_ids
+                rep_tool, rep_args = self.schemas.build_replacement_args(
+                    order_id=order["order_id"],
+                    line_ids=decision.line_ids,
+                    idempotency_key=rep_key,
+                )
                 is_oos = False
                 try:
-                    rep_res = await self.call_service("payments_replacement", rep_args)
+                    rep_res = await self.call_service(rep_tool, rep_args)
                     is_oos = bool(isinstance(rep_res, dict) and rep_res.get("out_of_stock"))
                 except Exception as rep_exc:
                     if "out_of_stock" in str(rep_exc).lower():
@@ -1147,7 +1069,7 @@ class HaldenTrailApp:
                     }
 
         order_customer = str(
-            _first_present(order, "customer", "customer_id", "customer_email") if order else customer_email
+            first_present(order, "customer", "customer_id", "customer_email") if order else (customer_id or customer_email)
         )
 
         if decision.requires_approval:
@@ -1174,25 +1096,15 @@ class HaldenTrailApp:
                 response=pending_plan,
             )
             if claimed:
-                tc_props, _ = self._tool_props("teamchat_request_approval")
-                if "subject" in tc_props or "reason" in tc_props:
-                    tc_args = {
-                        "channel": self.policy.approval_channel.lstrip("#"),
-                        "amount": decision.payout_cents,
-                        "reason": f"Halden policy {', '.join(decision.clauses)}: {decision.reason}",
-                        "subject": ticket_id,
-                        "idempotency_key": app_key,
-                    }
-                else:
-                    tc_args = {
-                        "channel": self.policy.approval_channel,
-                        "amount_cents": decision.payout_cents,
-                        "amount": float(Decimal(decision.payout_cents) / Decimal(100)),
-                        "summary": f"Ticket {ticket_id} ({decision.outcome_kind} {format_usd(decision.payout_cents)})",
-                        "ticket_id": ticket_id,
-                        "idempotency_key": app_key,
-                    }
-                req_res = await self.call_service("teamchat_request_approval", tc_args)
+                tc_tool, tc_args = self.schemas.build_approval_request_args(
+                    channel=self.policy.approval_channel,
+                    ticket_id=ticket_id,
+                    amount_cents=decision.payout_cents,
+                    reason=f"Halden policy {', '.join(decision.clauses)}: {decision.reason}",
+                    summary=f"Ticket {ticket_id} ({decision.outcome_kind} {format_usd(decision.payout_cents)})",
+                    idempotency_key=app_key,
+                )
+                req_res = await self.call_service(tc_tool, tc_args)
                 approval_id = str(
                     req_res.get("approval_id") if isinstance(req_res, dict) else f"appr-{ticket_id}"
                 )
@@ -1237,21 +1149,17 @@ class HaldenTrailApp:
         if decision.outcome_kind == "exchange":
             ex_key = f"exchange:{self.product_id}:{ticket_id}:{self.policy.version}"
             if self.db.get_business_operation(ex_key) is None:
-                ex_props, _ = self._tool_props("payments_exchange")
                 first_line = decision.line_ids[0] if decision.line_ids else ""
-                if "line_id" in ex_props and "line_ids" not in ex_props:
-                    sku = str(payload.get("sku") or payload.get("exchange_sku") or "")
-                    if not sku and order and order.get("lines"):
-                        sku = str(order["lines"][0].get("sku") or "EXCHANGE")
-                    ex_args = {
-                        "sku": sku or "EXCHANGE",
-                        "line_id": first_line,
-                        "order_id": order["order_id"],
-                        "idempotency_key": ex_key,
-                    }
-                else:
-                    ex_args = {"order_id": order["order_id"], "line_ids": decision.line_ids, "idempotency_key": ex_key}
-                await self.call_service("payments_exchange", ex_args)
+                sku = str(payload.get("sku") or payload.get("exchange_sku") or "")
+                if not sku and order and order.get("lines"):
+                    sku = str(order["lines"][0].get("sku") or "EXCHANGE")
+                ex_tool, ex_args = self.schemas.build_exchange_args(
+                    order_id=order["order_id"],
+                    line_ids=decision.line_ids,
+                    sku=sku or "EXCHANGE",
+                    idempotency_key=ex_key,
+                )
+                await self.call_service(ex_tool, ex_args)
                 await self._issue_label(
                     order["order_id"],
                     decision.free_label,
@@ -1301,12 +1209,10 @@ class HaldenTrailApp:
     async def _handle_approval_decided(
         self, request_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        approval_id = str(payload.get("approval_id") or "")
-        event_id = str(payload.get("event_id") or approval_id or request_id)
-        if "decision" in payload:
-            approved = str(payload.get("decision", "")).strip().lower() in {"approved", "approve", "true"}
-        else:
-            approved = bool(payload.get("approved", False))
+        ev = normalize_webhook_event(payload, kind_hint="approval.decided")
+        approval_id = ev["approval_id"]
+        event_id = ev["event_id"] or request_id
+        approved = bool(ev["approved"])
 
         # Deduplicate duplicate approval.decided events even under new request_id
         evt_key = f"approval_evt:{self.product_id}:{event_id}"
@@ -1370,6 +1276,35 @@ class HaldenTrailApp:
             "summary": f"Approval {approval_id} executed {pending['outcome_kind']} {format_usd(int(pending['payout_cents']))}",
         }
 
+    async def _handle_refund_settled(
+        self, request_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        ev = normalize_webhook_event(payload, kind_hint="refund.settled")
+        event_id = ev["event_id"] or ev["refund_id"] or request_id
+        settle_key = f"settlement_evt:{self.product_id}:{event_id}"
+        _, claimed = self.db.claim_business_operation(
+            idempotency_key=settle_key,
+            product_id=self.product_id,
+            operation="refund_settled",
+            request_id=request_id,
+            response={
+                "refund_id": ev["refund_id"],
+                "order_id": ev["order_id"],
+                "line_id": ev["line_id"],
+                "amount_cents": ev["amount_cents"],
+                "status": ev["status"],
+            },
+        )
+        if not claimed:
+            return {
+                "status": "handled",
+                "summary": f"Duplicate refund.settled event {event_id} ignored idempotently",
+            }
+        return {
+            "status": "handled",
+            "summary": f"Recorded refund settlement {ev['refund_id'] or event_id} ({format_usd(ev['amount_cents'])})",
+        }
+
     async def _execute_payout(
         self,
         *,
@@ -1389,50 +1324,22 @@ class HaldenTrailApp:
     ) -> None:
         ver = policy_version_override or self.policy.version
         payout_key = f"payout:{self.product_id}:{ticket_id}:{ver}"
-        amount_dollars = float(Decimal(payout_cents) / Decimal(100))
-
-        if outcome_kind == "refund":
-            tool = "payments_refund_line" if "payments_refund_line" in self._tool_schemas else "payments_refund"
-        else:
-            tool = "payments_credit_line" if "payments_credit_line" in self._tool_schemas else "payments_credit"
 
         # If payout already confirmed completed in SQLite, do not hit payments again.
         if self.db.get_business_operation(payout_key) is None:
-            if tool.endswith("_line"):
-                item_amount = payout_cents - shipping_refund_cents if (shipping_refund_cents > 0 and shipping_line_id) else payout_cents
-                if item_amount > 0:
-                    args: dict[str, Any] = {
-                        "order_id": order_id,
-                        "line_id": line_ids[0] if line_ids else "",
-                        "amount": item_amount,
-                        "reason": f"Halden policy {', '.join(clauses)} for ticket {ticket_id}",
-                        "idempotency_key": payout_key,
-                    }
-                    if tool == "payments_credit_line":
-                        args["customer"] = customer
-                    await self.call_service(tool, args)
-                if shipping_refund_cents > 0 and shipping_line_id:
-                    ship_args: dict[str, Any] = {
-                        "order_id": order_id,
-                        "line_id": shipping_line_id,
-                        "amount": shipping_refund_cents,
-                        "reason": f"Halden policy R5 shipping refund for ticket {ticket_id}",
-                        "idempotency_key": f"{payout_key}:ship",
-                    }
-                    if tool == "payments_credit_line":
-                        ship_args["customer"] = customer
-                    await self.call_service(tool, ship_args)
-            else:
-                await self.call_service(
-                    tool,
-                    {
-                        "order_id": order_id,
-                        "line_ids": line_ids,
-                        "amount_cents": payout_cents,
-                        "amount": amount_dollars,
-                        "idempotency_key": payout_key,
-                    },
-                )
+            payout_calls = self.schemas.build_payout_calls(
+                outcome_kind=outcome_kind,
+                order_id=order_id,
+                customer=customer,
+                line_ids=line_ids,
+                payout_cents=payout_cents,
+                shipping_refund_cents=shipping_refund_cents,
+                shipping_line_id=shipping_line_id,
+                reason=f"Halden policy {', '.join(clauses)} for ticket {ticket_id}",
+                idempotency_key=payout_key,
+            )
+            for pay_tool, pay_args in payout_calls:
+                await self.call_service(pay_tool, pay_args)
             self.db.claim_business_operation(
                 idempotency_key=payout_key,
                 product_id=self.product_id,

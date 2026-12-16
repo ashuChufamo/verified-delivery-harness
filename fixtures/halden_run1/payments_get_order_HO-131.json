@@ -1,0 +1,30 @@
+{
+  "source": "Sim Hours Run 1 replay step seq=56 (t_virtual_ms=51000000, clock 13:10) exact captured tool result",
+  "ticket_id": "TK-131",
+  "order_id": "HO-131",
+  "result": {
+    "order": {
+      "customer": "cust-131",
+      "delivered_on": "2026-12-08",
+      "dispute_open": false,
+      "email": "dee.hale@example.com",
+      "gift": false,
+      "id": "HO-131",
+      "lines": {
+        "L1": {
+          "credited": 0,
+          "final_sale": false,
+          "line_id": "L1",
+          "list_price": 2400,
+          "name": "Hiking socks 3-pack",
+          "paid": 2400,
+          "parts": [],
+          "qty": 1,
+          "refunded": 0,
+          "remaining": 2400,
+          "sku": "hiking-socks"
+        }
+      }
+    }
+  }
+}

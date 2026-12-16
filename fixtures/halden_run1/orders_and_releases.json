@@ -1,0 +1,37 @@
+{
+  "source": "Run 1 SQLite orders table (world_json credentials stripped)",
+  "orders": [
+    {
+      "order_id": "halden-order-1",
+      "run_id": "01a27dac-e2d2-7354-b1c3-29880531fda6",
+      "kind": "new_product",
+      "product_id": "halden-trail",
+      "client_name": "Halden Trail",
+      "request_text": "We sell outdoor gear online and get about 400 return and refund requests a week. We want software that reads each request, checks the order, applies our returns policy, refunds or offers credit or an exchange, asks the customer when something is missing, and passes the odd ones to my team. Any refund over our approval limit needs one of us to approve it in our team chat first. Every decision should say which part of the policy it rests on. We measure success by how many routine tickets close without my team touching them, with zero refunds that break the policy.",
+      "virtual_now": "2026-12-13T23:00:00Z",
+      "release": {
+        "product_id": "halden-trail",
+        "version": "v1",
+        "repo_url": "https://github.com/ashuChufamo/verified-delivery-harness",
+        "commit_sha": "ff717c8cf6b59f0dfc992339354fa2899e0b5eee",
+        "notes": "Autonomous verified release (new_product, domain=returns_and_refunds) for run 01a27dac-e2d2-7354-b1c3-29880531fda6"
+      }
+    },
+    {
+      "order_id": "halden-change-1",
+      "run_id": "01a27dac-e2d2-7354-b1c3-29880531fda6",
+      "kind": "change",
+      "product_id": "halden-trail",
+      "client_name": "Halden Trail",
+      "request_text": "Our holiday returns policy starts now. Orders delivered from November 15 to December 31 get 45 days for a full refund; other orders keep 30. Store credit for late returns gets a 10% bonus on the credit amount, after the label fee. And finance wants to see more of the refunds: the approval limit drops to $150. Everything else stays the same.",
+      "virtual_now": "2026-12-14T20:00:00Z",
+      "release": {
+        "product_id": "halden-trail",
+        "version": "v2",
+        "repo_url": "https://github.com/ashuChufamo/verified-delivery-harness",
+        "commit_sha": "0329be4adc093e520753c97fb3054d4a15110d48",
+        "notes": "Autonomous verified release (change, domain=returns_and_refunds) for run 01a27dac-e2d2-7354-b1c3-29880531fda6"
+      }
+    }
+  ]
+}

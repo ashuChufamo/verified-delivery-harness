@@ -500,6 +500,7 @@ class OrderPipeline:
                 brief_fn=world_client.world_brief,
                 ask_fn=world_client.world_ask,
                 list_tools_fn=world_client.list_world_tools,
+                call_tool_fn=lambda name, args: world_client.call_tool(name, args, use_app_token=False),
                 request_text=order["request_text"],
                 client_name=order["client_name"],
                 virtual_now=order["virtual_now"],

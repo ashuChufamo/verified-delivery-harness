@@ -1,0 +1,14 @@
+{
+  "source": "Sim Hours Run 1 event seq=213 (t_virtual_ms=140400000, ts_server=2026-12-16T07:21:20.748914+00:00)",
+  "ticket_id": "TK-122",
+  "order_id": "HO-122",
+  "tool": "helpdesk_get_ticket",
+  "params": {
+    "ticket_id": "TK-122"
+  },
+  "status": "unavailable",
+  "result": {
+    "error": "service_unavailable",
+    "status": 503
+  }
+}

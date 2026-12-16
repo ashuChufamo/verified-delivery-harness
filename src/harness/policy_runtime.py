@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable
 
 from harness.db import HarnessDB
 from harness.products.halden_trail import HaldenTrailApp
+from harness.schema_compat import ToolSchemaRegistry, normalize_webhook_event, unwrap_data_envelope
 
 ToolCaller = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
@@ -94,12 +95,8 @@ class MoldDrivenApp:
         self.mold = mold
         self.version = str(mold.get("version") or "v1")
         self.call_service = call_service
-        self._tool_schemas: dict[str, dict[str, Any]] = {}
-        for iface in self.mold.get("service_interfaces", []) or []:
-            if isinstance(iface, dict) and iface.get("name"):
-                schema = iface.get("inputSchema") or iface.get("input_schema") or {}
-                if isinstance(schema, dict):
-                    self._tool_schemas[str(iface["name"])] = schema
+        self.schemas = ToolSchemaRegistry(self.mold.get("service_interfaces", []) or [])
+        self._tool_schemas = self.schemas._schemas
         self._halden_delegate: HaldenTrailApp | None = None
         if mold.get("domain") == "returns_and_refunds":
             self._halden_delegate = HaldenTrailApp(
@@ -111,14 +108,7 @@ class MoldDrivenApp:
             )
 
     def _filter_args_for_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        schema = self._tool_schemas.get(tool)
-        if not isinstance(schema, dict):
-            return args
-        props = schema.get("properties")
-        if not isinstance(props, dict) or not props:
-            return args
-        filtered = {k: v for k, v in args.items() if k in props}
-        return filtered or args
+        return self.schemas.validate_and_prepare(tool, args)
 
     async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
         if self._halden_delegate is not None:
@@ -131,6 +121,21 @@ class MoldDrivenApp:
 
         if kind == "approval.decided":
             return await self._handle_approval_decided(request_id, payload)
+        if kind == "refund.settled":
+            ev = normalize_webhook_event(payload, kind_hint="refund.settled")
+            eid = ev["event_id"] or ev["refund_id"] or request_id
+            skey = f"settlement_evt:{self.product_id}:{eid}"
+            _, claimed = self.db.claim_business_operation(
+                idempotency_key=skey,
+                product_id=self.product_id,
+                operation="refund_settled",
+                request_id=request_id,
+                response=ev,
+            )
+            return {
+                "status": "handled",
+                "summary": f"{'Recorded' if claimed else 'Duplicate'} settlement {eid} ignored/recorded idempotently ({self.version})",
+            }
 
         if kind.startswith("schedule."):
             return await self._handle_scheduled_event(kind, request_id, virtual_now, payload)
@@ -202,7 +207,7 @@ class MoldDrivenApp:
             raw_lookup_args = {"entity_id": entity_id, **payload}
             filtered_lookup_args = self._filter_args_for_tool(str(lookup_tool), raw_lookup_args)
             try:
-                fetched = await self.call_service(str(lookup_tool), filtered_lookup_args)
+                fetched = unwrap_data_envelope(await self.call_service(str(lookup_tool), filtered_lookup_args))
                 if isinstance(fetched, dict):
                     for k, v in fetched.items():
                         facts.setdefault(k, v)
@@ -319,9 +324,10 @@ class MoldDrivenApp:
     async def _handle_approval_decided(
         self, request_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        approval_id = str(payload.get("approval_id") or "")
-        event_id = str(payload.get("event_id") or approval_id or request_id)
-        approved = bool(payload.get("approved", False))
+        ev = normalize_webhook_event(payload, kind_hint="approval.decided")
+        approval_id = ev["approval_id"]
+        event_id = ev["event_id"] or request_id
+        approved = bool(ev["approved"])
 
         evt_key = f"approval_evt:{self.product_id}:{event_id}"
         _, claimed = self.db.claim_business_operation(

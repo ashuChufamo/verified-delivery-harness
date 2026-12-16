@@ -118,6 +118,22 @@ CREATE TABLE IF NOT EXISTS webhook_receipts (
     body_text TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delivery_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    request_id TEXT NOT NULL,
+    product_id TEXT NOT NULL,
+    ticket_id TEXT,
+    served_by_version TEXT NOT NULL,
+    tool_name TEXT,
+    failure_category TEXT NOT NULL,
+    validation_error TEXT NOT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms REAL NOT NULL DEFAULT 0.0,
+    disposition TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -696,6 +712,75 @@ class HarnessDB:
                 """,
                 (webhook_id, status_code, content_type, body_text, now),
             )
+
+    def record_delivery_failure(
+        self,
+        *,
+        run_id: str | None,
+        request_id: str,
+        product_id: str,
+        ticket_id: str | None,
+        served_by_version: str,
+        tool_name: str | None,
+        failure_category: str,
+        validation_error: str,
+        retry_count: int,
+        elapsed_ms: float,
+        disposition: str,
+    ) -> dict[str, Any]:
+        """Persist observable delivery failure telemetry without poisoning `deliveries` idempotency."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO delivery_failures (
+                    run_id, request_id, product_id, ticket_id, served_by_version,
+                    tool_name, failure_category, validation_error, retry_count,
+                    elapsed_ms, disposition, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    request_id,
+                    product_id,
+                    ticket_id,
+                    served_by_version,
+                    tool_name,
+                    failure_category,
+                    validation_error,
+                    retry_count,
+                    elapsed_ms,
+                    disposition,
+                    now,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+        return {
+            "id": row_id,
+            "run_id": run_id,
+            "request_id": request_id,
+            "product_id": product_id,
+            "ticket_id": ticket_id,
+            "served_by_version": served_by_version,
+            "tool_name": tool_name,
+            "failure_category": failure_category,
+            "validation_error": validation_error,
+            "retry_count": retry_count,
+            "elapsed_ms": elapsed_ms,
+            "disposition": disposition,
+            "created_at": now,
+        }
+
+    def list_delivery_failures(self, request_id: str | None = None) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            if request_id:
+                rows = conn.execute(
+                    "SELECT * FROM delivery_failures WHERE request_id = ? ORDER BY id ASC",
+                    (request_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM delivery_failures ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
 
     def list_orders(self, product_id: str | None = None) -> list[dict[str, Any]]:
         with self.readonly() as conn:

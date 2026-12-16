@@ -75,6 +75,62 @@ def _order(
     }
 
 
+def _live_order(
+    *,
+    order_id: str = "HO-131",
+    delivered_on: str = "2026-12-08",
+    paid_cents: int = 2400,
+    shipping_cents: int = 0,
+    final_sale: bool = False,
+    gift: bool = False,
+    dispute_open: bool = False,
+    refunded_cents: int = 0,
+    credited_cents: int = 0,
+    parts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Exact live Sim Hours `payments_get_order` shape (`id`, `delivered_on`, `dispute_open`, dict `lines`, `parts`)."""
+    lines: dict[str, Any] = {
+        "L1": {
+            "line_id": "L1",
+            "sku": "hiking-socks",
+            "name": "Hiking socks 3-pack",
+            "paid": paid_cents,
+            "list_price": paid_cents,
+            "final_sale": final_sale,
+            "parts": parts or [],
+            "qty": 1,
+            "refunded": refunded_cents,
+            "credited": credited_cents,
+            "remaining": max(0, paid_cents - refunded_cents - credited_cents),
+        }
+    }
+    if shipping_cents > 0:
+        lines["SHIP"] = {
+            "line_id": "SHIP",
+            "sku": "SHIP",
+            "name": "Shipping",
+            "paid": shipping_cents,
+            "list_price": shipping_cents,
+            "final_sale": False,
+            "parts": [],
+            "qty": 1,
+            "refunded": 0,
+            "credited": 0,
+            "remaining": shipping_cents,
+        }
+    return {
+        "order": {
+            "id": order_id,
+            "customer": f"cust-{order_id}",
+            "email": "dee.hale@example.com",
+            "delivered_on": delivered_on,
+            "gift": gift,
+            "dispute_open": dispute_open,
+            "lines": lines,
+        }
+    }
+
+
 def build_halden_spec_cases(
     policy_version: str = "v1", mold: Mold | None = None
 ) -> list[ExecutableTestCase]:
@@ -312,6 +368,51 @@ def build_halden_spec_cases(
                 "virtual_now": "2026-12-14",
             },
             expected={"outcome_kind": "decline", "payout_cents": 0},
+        ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-SCHEMA-ORDER",
+            rule_id="LIVE-SCHEMA",
+            description="Live Sim Hours HO-131 shape (`id`, `delivered_on`, dict `lines`, `SHIP`, `paid` cents)",
+            is_money_moving=True,
+            input_payload={
+                "order": _live_order(order_id="HO-131", delivered_on="2026-12-08", paid_cents=2400, shipping_cents=500),
+                "customer_returns_90d": 0,
+                "message": "Unused, tags still on, wrong size.",
+                "virtual_now": "2026-12-14",
+            },
+            expected={"outcome_kind": "refund", "payout_cents": 1600, "requires_approval": False},
+        ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-SCHEMA-DISPUTE",
+            rule_id="LIVE-SCHEMA",
+            description="Live Sim Hours `dispute_open: true` escalates R11 with zero money moved",
+            is_money_moving=False,
+            input_payload={
+                "order": _live_order(order_id="HO-DISP", delivered_on="2026-12-08", paid_cents=5000, dispute_open=True),
+                "customer_returns_90d": 0,
+                "message": "Returning unused item.",
+                "virtual_now": "2026-12-14",
+            },
+            expected={"outcome_kind": "hand_to_person", "payout_cents": 0, "helpdesk_status": "with_person"},
+        ),
+        ExecutableTestCase(
+            check_id="CHK-LIVE-SCHEMA-KIT",
+            rule_id="LIVE-SCHEMA",
+            description="Live Sim Hours dict `lines` + `parts` key prorates partial kit refund",
+            is_money_moving=True,
+            input_payload={
+                "order": _live_order(
+                    order_id="HO-KIT",
+                    delivered_on="2026-12-02",
+                    paid_cents=12000,
+                    parts=[{"name": "pot", "list_price": 8000}, {"name": "pan", "list_price": 6000}],
+                ),
+                "customer_returns_90d": 0,
+                "message": "Returning the unused pan only.",
+                "virtual_now": "2026-12-14",
+                "returned_kit_parts": ["pan"],
+            },
+            expected={"outcome_kind": "refund", "payout_cents": 4343},
         ),
     ]
     if is_v2:
@@ -604,11 +705,12 @@ class IndependentExaminer:
 
         runner = (
             "import importlib.util, json, sys; "
+            "import schema_compat; "
             "spec = importlib.util.spec_from_file_location('gen_app', sys.argv[1]); "
             "mod = importlib.util.module_from_spec(spec); "
             "spec.loader.exec_module(mod); "
             "m = mod.load_mold(); "
-            "print(json.dumps({'product_id': m['product_id'], 'version': m['version'], 'rules': len(m['rules']), 'has_runtime': callable(getattr(mod, 'create_standalone_runtime', None))}))"
+            "print(json.dumps({'product_id': m['product_id'], 'version': m['version'], 'rules': len(m['rules']), 'has_runtime': callable(getattr(mod, 'create_standalone_runtime', None)), 'has_schema_compat': callable(getattr(schema_compat, 'normalize_order_payload', None))}))"
         )
         proc = subprocess.run(
             [sys.executable, "-c", runner, str(repo_dir / "app.py")],
@@ -631,7 +733,7 @@ class IndependentExaminer:
             failures.append(f"Standalone load failed: {proc.stderr.strip()}")
         else:
             info = json.loads(proc.stdout.strip())
-            if not info.get("has_runtime") or info.get("rules", 0) < 1:
+            if not info.get("has_runtime") or not info.get("has_schema_compat") or info.get("rules", 0) < 1:
                 failures.append(f"Generated app missing standalone runtime or rules: {info}")
             else:
                 passed_checks += 1
@@ -679,6 +781,10 @@ class IndependentExaminer:
         def run_mutant_app(mutant_dir: Path, app_mutator: Callable[[str], str], cases: list[ExecutableTestCase]) -> list[str]:
             mutant_dir.mkdir(parents=True, exist_ok=True)
             (mutant_dir / "mold.json").write_text(json.dumps(mold_dict, indent=2), encoding="utf-8")
+            for support_file in ("runtime_lib.py", "schema_compat.py", "halden_engine.py"):
+                src_sup = repo_dir / support_file
+                if src_sup.exists():
+                    (mutant_dir / support_file).write_text(src_sup.read_text(encoding="utf-8"), encoding="utf-8")
             orig_code = (repo_dir / "app.py").read_text(encoding="utf-8")
             (mutant_dir / "app.py").write_text(app_mutator(orig_code), encoding="utf-8")
             return [c.check_id for c, ok, _ in self._run_cases_batch_in_subprocess(mutant_dir, src_root, cases) if not ok]
@@ -751,5 +857,13 @@ class IndependentExaminer:
                 )
             c7 = run_mutant_app(tpath / "m7", m7_mut, cases_v2)
             outcomes.append(MutationOutcome("MUT-7-POST-CHANGE-LIMIT", "Executable mutant: keeps $250 limit instead of $150 in v2", bool(c7), c7))
+
+            # M8: Broken live-schema normalization (drops delivered_on)
+            c8 = run_mutant_app(
+                tpath / "m8",
+                lambda code: code.replace("MUTANT_MODE = None", "MUTANT_MODE = 'break_live_schema'"),
+                cases_v1,
+            )
+            outcomes.append(MutationOutcome("MUT-8-LIVE-SCHEMA", "Executable mutant: fails on live delivered_on / dict lines schema", bool(c8), c8))
 
         return outcomes

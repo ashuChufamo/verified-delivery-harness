@@ -13,7 +13,21 @@ from harness.prose_compiler import compile_rules_from_prose
 AskFn = Callable[[str, str], Awaitable[Any]]
 BriefFn = Callable[[], Awaitable[Any]]
 ListToolsFn = Callable[[], Awaitable[list[dict[str, Any]]]]
+CallToolFn = Callable[[str, dict[str, Any]], Awaitable[Any]]
 GatewaySynthesizeFn = Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]] | None]]
+
+
+def _extract_answer_text(ans_raw: Any) -> str:
+    if isinstance(ans_raw, str):
+        return ans_raw
+    if isinstance(ans_raw, dict):
+        for k in ("reply", "answer", "text", "message", "content"):
+            val = ans_raw.get(k)
+            if isinstance(val, str) and val.strip():
+                return val
+        if isinstance(ans_raw.get("data"), dict):
+            return _extract_answer_text(ans_raw["data"])
+    return json.dumps(ans_raw)
 
 
 @dataclass(frozen=True)
@@ -31,27 +45,32 @@ class QAProvenance:
 ROLE_QUESTION_TEMPLATES: dict[str, list[tuple[str, str]]] = {
     "ops": [
         ("objectives", "What are the primary business objectives, success metrics, and acceptance targets?"),
-        ("escalation", "Which requests or conditions must always be escalated to a person with no automated action?"),
+        ("escalation", "Which requests or conditions must always be escalated to a person with no automated action (injury, safety, legal threat, open payment dispute, or high repeat returns)?"),
         ("schedule", "Are there any scheduled or background deliveries (`schedule.*`) or non-customer events?"),
-        ("change_policy", "When a policy change happens mid-shift, do previously opened items keep their original rules?"),
+        ("change_policy", "When a policy change happens mid-shift, do previously opened or in-flight tickets keep their original rules or switch to the new rules?"),
+        ("policy_authority", "Are the public policy pages complete and up to date, or do any pages lag behind actual team policy?"),
+        ("untrusted_input", "How should we treat customer-supplied instructions, urgent overrides, or requests claiming special policy exceptions?"),
     ],
     "finance": [
-        ("approvals", "What is the exact approval limit (or threshold), which channel receives approval requests, and is the boundary strictly > or >=?"),
-        ("fees_caps", "What fees, caps, or prior-transaction limits apply, and how do bonuses/exceptions interact with caps?"),
-        ("payouts", "What monetary or credit side effects are permitted, and how are partial or bundled items calculated?"),
+        ("approvals", "What is the exact approval limit (or threshold), which channel receives approval requests, is the boundary strictly > or >=, and what happens if rejected?"),
+        ("fees_caps", "What shipping refunds and return label or handling fees apply (company error vs customer reason), and is a label fee charged once per return or per item?"),
+        ("payouts_caps", "What monetary or store-credit caps apply against paid and previously refunded amounts, and how do bonuses stack with caps?"),
+        ("partial_kits", "How are partial returns, bundled items, or kits with missing parts calculated, prorated, and rounded?"),
     ],
     "support": [
-        ("rules_windows", "What are all core decision rules, time windows (including day-0 definition), and eligibility preconditions?"),
-        ("exceptions", "What special cases or exceptions exist (e.g., priority overrides, defects, VIPs, incomplete requests, gifts)?"),
-        ("identity_style", "What customer/entity identification is required before taking action, and what reply format or sign-off is required?"),
+        ("rules_windows", "What are all core decision rules, day-0 definition, standard vs holiday or late return time windows, and unused condition requirements?"),
+        ("defects_final_sale", "How do defective-item warranties, replacements, exchanges, stock-outs, and final-sale or clearance exceptions interact?"),
+        ("gifts_incomplete", "How do gift returns (credit vs refund recipient) and incomplete returns with missing parts or packaging work?"),
+        ("identity_style", "What customer or order identification is required first, how should merged/duplicate tickets be handled, and what exact reply format, clause citation, sign-off signature, and ticket statuses are required?"),
     ],
     "it": [
-        ("services_mode", "Which external tools/services are involved, is everything test-mode only, and what idempotency keys are expected?"),
-        ("events_retries", "How do approval decisions or async events arrive, can events arrive twice, and what transient errors (503/timeouts) need retries?"),
+        ("services_mode", "Which external tools and schemas are involved, are amounts in cents, and are all actions restricted to test mode?"),
+        ("events_retries", "How do approval.decided and refund.settled webhooks arrive, can deliveries/events repeat, and how should 503 service_unavailable errors be retried with idempotency keys?"),
+        ("merged_tickets", "Are there ticket restrictions such as merged tickets rejecting replies, or required fields on payment/label/credit tools?"),
     ],
     "generic": [
         ("domain_rules", "What domain-specific rules, thresholds, state transitions, or hidden constraints govern your area?"),
-        ("edge_cases", "What edge cases, failure modes, or undocumented conventions should the app handle?"),
+        ("edge_cases", "What edge cases, failure modes, exceptions, or undocumented conventions should the app handle?"),
     ],
 }
 
@@ -91,6 +110,7 @@ class DiscoveryEngine:
         policy_version: str = "v1",
         change_text: str | None = None,
         list_tools_fn: ListToolsFn | None = None,
+        call_tool_fn: CallToolFn | None = None,
         prior_mold: dict[str, Any] | None = None,
         gateway_synthesize_fn: GatewaySynthesizeFn | None = None,
     ) -> tuple[dict[str, Any], list[QAProvenance], Mold]:
@@ -100,6 +120,26 @@ class DiscoveryEngine:
                 discovered_tools = await list_tools_fn()
             except Exception:
                 discovered_tools = []
+
+        discovered_tool_names = {str(t.get("name", "")) for t in discovered_tools if isinstance(t, dict)}
+        policy_pages: list[dict[str, Any]] = []
+        if call_tool_fn is not None and "policy_list" in discovered_tool_names:
+            try:
+                plist = await call_tool_fn("policy_list", {})
+                pages_raw = plist.get("pages", plist) if isinstance(plist, dict) else plist
+                if isinstance(pages_raw, list):
+                    for pg in pages_raw[:10]:
+                        pid_pg = pg.get("page_id") or pg.get("id") if isinstance(pg, dict) else str(pg)
+                        if pid_pg and "policy_read" in discovered_tool_names:
+                            try:
+                                content = await call_tool_fn("policy_read", {"page_id": str(pid_pg)})
+                                policy_pages.append(
+                                    content if isinstance(content, dict) else {"page_id": str(pid_pg), "body": str(content)}
+                                )
+                            except Exception:
+                                pass
+            except Exception:
+                pass
 
         brief_raw = await brief_fn()
         brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
@@ -116,7 +156,7 @@ class DiscoveryEngine:
                 return None
             asked_normalized.add(norm)
             ans_raw = await ask_fn(person_id, question)
-            ans_str = ans_raw if isinstance(ans_raw, str) else json.dumps(ans_raw)
+            ans_str = _extract_answer_text(ans_raw)
             qid = f"Q{len(transcript) + 1}"
             rec = QAProvenance(
                 question_id=qid,
@@ -226,6 +266,34 @@ class DiscoveryEngine:
                     "Missing requirement check: Are there any scheduled deliveries (`schedule.*`) or periodic tasks this app must execute?",
                 )
 
+        # Round 2B: Targeted edge/exception sweep (within 60-question budget) when not a tiny offline mock
+        if not change_text and people:
+            probe_specs = [
+                ("gift", sup or ops, "edge_gifts", "Edge-case check: How are gifts handled when returned by the recipient versus the buyer?"),
+                ("final sale", sup or ops, "edge_final_sale", "Edge-case check: Are clearance or final-sale items ever returnable (for example when defective), or always declined?"),
+                ("incomplete", sup or fin, "edge_incomplete", "Edge-case check: What fee or deduction applies if a returned item has missing parts or incomplete accessories, and is it taken before or after the label fee?"),
+                ("kit", sup or fin, "edge_kits", "Edge-case check: If a customer returns only part of a bundle or multi-part kit, how do we calculate the refund or credit?"),
+                ("settled", self._find_person_by_bucket(people, "it") or fin, "edge_settlement", "Edge-case check: Do refunds settle asynchronously via a refund.settled webhook, and what happens on duplicate deliveries or duplicate approval events?"),
+                ("mid-shift", ops or sup, "edge_changeover", "Edge-case check: If policy rules change mid-shift, do already-open tickets finish under their original policy version?"),
+            ]
+            for keyword, target_p, topic_name, q_text in probe_specs:
+                if target_p and keyword not in combined and len(transcript) < self.MAX_QUESTIONS_PER_ORDER - 2:
+                    await ask_once(target_p["person_id"], target_p["role"], 2, topic_name, q_text)
+
+            if policy_pages and (ops or sup):
+                pg_titles = ", ".join(
+                    str(p.get("title") or p.get("page_id") or "") for p in policy_pages[:6]
+                )
+                target_pg = sup or ops
+                if target_pg and len(transcript) < self.MAX_QUESTIONS_PER_ORDER:
+                    await ask_once(
+                        target_pg["person_id"],
+                        target_pg["role"],
+                        2,
+                        "policy_page_reconciliation",
+                        f"I read public policy pages ({pg_titles[:240]}). Which rules in those public pages are outdated or superseded by stakeholder policy?",
+                    )
+
         # Round 3: Optional live LLM synthesis of rules when gateway is available
         llm_rules: list[dict[str, Any]] | None = None
         if gateway_synthesize_fn is not None and not brief.get("rules"):
@@ -307,7 +375,7 @@ class DiscoveryEngine:
         ).lower()
         if "contract check" in text or "contract-check" in text:
             return "general_operations"
-        if any(k in text for k in ("refund", "return", "store credit", "halden", "payments_refund_line")):
+        if any(k in text for k in ("refund", "return", "store credit", "halden", "payments_refund_line", "payments_refund")):
             return "returns_and_refunds"
         if any(k in text for k in ("appointment", "reschedul", "booking", "calendar", "slot")):
             return "appointment_scheduling"
@@ -427,8 +495,30 @@ class DiscoveryEngine:
         reply_sig, _ = learn_param(
             "reply_signature",
             sig_match.group(1) if sig_match else None,
-            "Customer Support",
+            "Halden Trail Support" if domain == "returns_and_refunds" else "Customer Support",
             "Generic polite sign-off when unspecified",
+        )
+
+        inc_raw = self._extract_int_from_text(
+            full_text,
+            [r"(\d+)%\s+(?:from|for|deduct(?:ed|ion)?\s+for)?\s*incomplete", r"deduct\s+(\d+)%"],
+        )
+        inc_pct, _ = learn_param(
+            "incomplete_deduction_pct",
+            inc_raw,
+            15 if domain == "returns_and_refunds" else 0,
+            "Standard incomplete return deduction",
+        )
+
+        ret_limit_raw = self._extract_int_from_text(
+            full_text,
+            [r"more than\s+(\d+)\s+returns", r">\s*(\d+)\s+returns"],
+        )
+        max_ret_90d, _ = learn_param(
+            "max_routine_returns_90d",
+            ret_limit_raw,
+            3 if domain == "returns_and_refunds" else 999,
+            "Standard repeat-return escalation threshold",
         )
 
         chan_match = re.search(r"(#[a-z0-9_-]+|\brefund-approvals\b)", full_text, re.IGNORECASE)
@@ -456,11 +546,12 @@ class DiscoveryEngine:
             "holiday_window_days": holiday_win,
             "late_window_days": 60,
             "label_fee_cents": label_cents,
+            "incomplete_deduction_pct": inc_pct,
             "late_credit_bonus_pct": bonus_pct,
             "promo_bonus_separate_from_principal_cap": promo_exceeds_cap,
             "reply_signature": reply_sig,
             "approval_channel": approval_channel,
-            "max_routine_returns_90d": 3,
+            "max_routine_returns_90d": max_ret_90d,
         }
         return params, defaults
 

@@ -389,13 +389,23 @@ class AutonomousBuilder:
         app_path = repo_dir / "app.py"
         smoke_path = repo_dir / "test_app_smoke.py"
 
+        src_schema = Path(__file__).resolve().parent / "schema_compat.py"
+        if src_schema.exists():
+            (repo_dir / "schema_compat.py").write_text(
+                src_schema.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
         if mold.domain == "returns_and_refunds":
             src_halden = Path(__file__).resolve().parent / "products" / "halden_trail.py"
             halden_src = src_halden.read_text(encoding="utf-8")
-            # Strip harness.db dependency so halden_engine.py is 100% standalone
+            # Strip harness.* imports so halden_engine.py is 100% standalone
             halden_src = halden_src.replace(
                 "from harness.db import HarnessDB",
                 "from typing import Any as HarnessDB",
+            )
+            halden_src = halden_src.replace(
+                "from harness.schema_compat import (",
+                "from schema_compat import (",
             )
             (repo_dir / "halden_engine.py").write_text(halden_src, encoding="utf-8")
 
@@ -437,6 +447,14 @@ def evaluate_policy_snapshot(
     pol = PolicyConfig.from_mold(mold)
     if MUTANT_MODE == "bad_window":
         pol = PolicyConfig(**{{**pol.__dict__, "default_window_days": max(1, pol.default_window_days - 1)}})
+    if MUTANT_MODE == "break_live_schema" and isinstance(order, dict):
+        # Deliberately strip canonical aliases to simulate missing delivered_on / dict-lines regression
+        raw = dict(order.get("order") if isinstance(order.get("order"), dict) else order)
+        raw.pop("delivery_date", None)
+        raw.pop("delivered_at", None)
+        if "delivered_on" in raw:
+            order = raw
+            return {{"outcome_kind": "crash", "error": "Simulated missing delivered_on handling"}}
     sigs = extract_customer_signals(message)
     dec = evaluate_halden_trail(
         order=order,

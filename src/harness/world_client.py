@@ -29,9 +29,31 @@ FACTORY_ONLY_TOOLS = frozenset(
 class WorldClientError(RuntimeError):
     """Raised when a World MCP tool call fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool_name: str = "",
+        retry_count: int = 0,
+        retryable: bool = True,
+    ) -> None:
+        self.tool_name = tool_name
+        self.retry_count = retry_count
+        self.retryable = retryable
+        super().__init__(message)
+
 
 class NonRetryableWorldError(WorldClientError):
-    """Raised on permanent tool/client errors (401, invalid_args, out_of_stock, etc.)."""
+    """Raised on permanent tool/client errors (400, 401, 403, 404, invalid_args, out_of_stock, etc.)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool_name: str = "",
+        retry_count: int = 0,
+    ) -> None:
+        super().__init__(message, tool_name=tool_name, retry_count=retry_count, retryable=False)
 
 
 class WorldClient:
@@ -60,6 +82,7 @@ class WorldClient:
         self._rpc_id = 0
         self._tool_names: set[str] | None = None
         self._ask_tool: str | None = None
+        self.last_retry_count = 0
 
     def is_token_expired(self, now_utc: datetime | None = None) -> bool:
         if not self.expires_at:
@@ -70,6 +93,51 @@ class WorldClient:
         now = now_utc or datetime.now(timezone.utc)
         return now >= exp
 
+    @staticmethod
+    def _is_transient_message(text: str, status_val: Any = None) -> bool:
+        if status_val in {429, 502, 503, 504, "unavailable", "timeout", "temporarily_unavailable"}:
+            return True
+        low = text.lower()
+        return any(
+            tok in low
+            for tok in (
+                "503",
+                "502",
+                "504",
+                "429",
+                "service_unavailable",
+                "temporarily unavailable",
+                "temporarily_unavailable",
+                "timeout",
+                "timed out",
+                "rate_limit",
+                "too many requests",
+                "connection reset",
+                "try again",
+            )
+        )
+
+    @classmethod
+    def _is_permanent_message(cls, text: str, status_val: Any = None) -> bool:
+        if status_val in {400, 401, 403, 404, 422}:
+            return True
+        low = text.lower()
+        return any(
+            tok in low
+            for tok in (
+                "invalid_args",
+                "invalid_params",
+                "unauthorized",
+                "forbidden",
+                "not_found",
+                "out_of_stock",
+                "exceeds_remaining",
+                "ticket_merged",
+                "already_settled",
+                "validation",
+            )
+        )
+
     async def _post_rpc(
         self,
         method: str,
@@ -78,12 +146,20 @@ class WorldClient:
         use_app_token: bool = False,
         max_attempts: int = 4,
         timeout_seconds: float = 20.0,
+        deadline_seconds: float | None = None,
+        expect_tool_envelope: bool = False,
+        tool_label: str = "",
     ) -> Any:
+        label = tool_label or method
         if self.is_token_expired():
-            raise WorldClientError(f"World token expired at {self.expires_at}")
+            raise NonRetryableWorldError(
+                f"World token expired at {self.expires_at}", tool_name=label
+            )
         token = self.app_token if use_app_token else self.factory_token
         if not self.mcp_url or not token:
-            raise WorldClientError(f"Missing mcp_url or token for RPC {method}")
+            raise NonRetryableWorldError(
+                f"Missing mcp_url or token for RPC {method}", tool_name=label
+            )
 
         self._rpc_id += 1
         rpc_payload = {
@@ -98,38 +174,94 @@ class WorldClient:
             "Accept": "application/json, text/event-stream",
         }
 
+        started = time.perf_counter()
         last_err: Exception | None = None
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             for attempt in range(1, max_attempts + 1):
+                self.last_retry_count = attempt - 1
                 try:
                     resp = await client.post(self.mcp_url, headers=headers, json=rpc_payload)
-                    if resp.status_code == 401:
-                        raise NonRetryableWorldError(f"Unauthorized (401) calling {method}")
+                    if resp.status_code in {400, 401, 403, 404, 422}:
+                        raise NonRetryableWorldError(
+                            f"Permanent HTTP {resp.status_code} calling {label}",
+                            tool_name=label,
+                            retry_count=attempt - 1,
+                        )
                     if resp.status_code in {429, 502, 503, 504}:
                         raise WorldClientError(
-                            f"Transient HTTP {resp.status_code} from {method}"
+                            f"Transient HTTP {resp.status_code} from {label}",
+                            tool_name=label,
+                            retry_count=attempt - 1,
+                            retryable=True,
                         )
                     resp.raise_for_status()
-                    data = self._parse_mcp_response(resp)
+                    if not (resp.text or "").strip():
+                        raise WorldClientError(
+                            f"Empty HTTP response body from {label}",
+                            tool_name=label,
+                            retry_count=attempt - 1,
+                            retryable=True,
+                        )
+                    data = self._parse_mcp_response(resp, tool_name=label, retry_count=attempt - 1)
                     if isinstance(data, dict) and data.get("isError"):
                         text_err = self._extract_text(data)
-                        if "503" in text_err or "temporarily unavailable" in text_err.lower():
-                            raise WorldClientError(f"Transient tool error in {method}: {text_err}")
-                        raise NonRetryableWorldError(f"Tool {method} returned error: {text_err}")
+                        if self._is_transient_message(text_err):
+                            raise WorldClientError(
+                                f"Transient tool error in {label}: {text_err}",
+                                tool_name=label,
+                                retry_count=attempt - 1,
+                                retryable=True,
+                            )
+                        raise NonRetryableWorldError(
+                            f"Tool {label} returned error: {text_err}",
+                            tool_name=label,
+                            retry_count=attempt - 1,
+                        )
+                    if expect_tool_envelope:
+                        return self._unwrap_result(data, tool_name=label, retry_count=attempt - 1)
                     return data
                 except NonRetryableWorldError:
                     raise
                 except (httpx.TimeoutException, httpx.TransportError, WorldClientError) as exc:
-                    last_err = exc
+                    if isinstance(exc, WorldClientError):
+                        last_err = WorldClientError(
+                            str(exc), tool_name=label, retry_count=attempt - 1, retryable=True
+                        )
+                    else:
+                        last_err = WorldClientError(
+                            f"{type(exc).__name__} calling {label}: {exc}",
+                            tool_name=label,
+                            retry_count=attempt - 1,
+                            retryable=True,
+                        )
                     if attempt == max_attempts:
                         break
-                    await asyncio.sleep(min(0.25 * (2 ** (attempt - 1)), 2.0))
+                    delay = min(0.25 * (2 ** (attempt - 1)), 2.0)
+                    if deadline_seconds is not None:
+                        remaining = deadline_seconds - (time.perf_counter() - started)
+                        if remaining <= 0.05:
+                            break
+                        delay = min(delay, max(0.01, remaining - 0.05))
+                    await asyncio.sleep(delay)
 
-        raise WorldClientError(f"RPC {method} failed after {max_attempts} attempts: {last_err}")
+        assert last_err is not None
+        if isinstance(last_err, WorldClientError):
+            raise WorldClientError(
+                f"RPC {label} failed after {max_attempts} attempts: {last_err}",
+                tool_name=label,
+                retry_count=self.last_retry_count,
+                retryable=True,
+            )
+        raise WorldClientError(
+            f"RPC {label} failed after {max_attempts} attempts: {last_err}",
+            tool_name=label,
+            retry_count=self.last_retry_count,
+            retryable=True,
+        )
 
     async def list_world_tools(self, *, use_app_token: bool = False) -> list[dict[str, Any]]:
         """Dynamically discover scenario service schemas via MCP tools/list."""
-        res = await self._post_rpc("tools/list", {}, use_app_token=use_app_token)
+        res = await self._post_rpc("tools/list", {}, use_app_token=use_app_token, tool_label="tools/list")
         if isinstance(res, dict) and isinstance(res.get("tools"), list):
             tools = list(res["tools"])
             self._tool_names = {str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name")}
@@ -144,21 +276,29 @@ class WorldClient:
         use_app_token: bool = False,
         max_attempts: int = 4,
         timeout_seconds: float = 20.0,
+        deadline_seconds: float | None = None,
     ) -> Any:
         # Strict token separation guard
         if tool_name in FACTORY_ONLY_TOOLS and use_app_token:
-            raise WorldClientError(f"Security violation: {tool_name} must never use app_token")
-        data = await self._post_rpc(
+            raise NonRetryableWorldError(
+                f"Security violation: {tool_name} must never use app_token",
+                tool_name=tool_name,
+            )
+        return await self._post_rpc(
             "tools/call",
             {"name": tool_name, "arguments": arguments or {}},
             use_app_token=use_app_token,
             max_attempts=max_attempts,
             timeout_seconds=timeout_seconds,
+            deadline_seconds=deadline_seconds,
+            expect_tool_envelope=True,
+            tool_label=tool_name,
         )
-        return self._unwrap_result(data)
 
-    @staticmethod
-    def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
+    @classmethod
+    def _parse_mcp_response(
+        cls, resp: httpx.Response, *, tool_name: str = "", retry_count: int = 0
+    ) -> dict[str, Any]:
         ctype = resp.headers.get("content-type", "")
         if "text/event-stream" in ctype:
             for line in reversed(resp.text.splitlines()):
@@ -166,14 +306,40 @@ class WorldClient:
                     raw = line[5:].strip()
                     if raw:
                         parsed = json.loads(raw)
+                        if isinstance(parsed, dict) and "error" in parsed and parsed["error"] is not None:
+                            cls._raise_jsonrpc_error(parsed["error"], tool_name=tool_name, retry_count=retry_count)
                         return parsed.get("result", parsed)
         try:
             body = resp.json()
-        except Exception:
+        except Exception as exc:
+            if not (resp.text or "").strip():
+                raise WorldClientError(
+                    f"Empty response body from {tool_name}",
+                    tool_name=tool_name,
+                    retry_count=retry_count,
+                    retryable=True,
+                ) from exc
             return {"content": [{"type": "text", "text": resp.text}]}
-        if isinstance(body, dict) and "error" in body:
-            raise WorldClientError(f"JSON-RPC error: {body['error']}")
+        if isinstance(body, dict) and "error" in body and body["error"] is not None:
+            cls._raise_jsonrpc_error(body["error"], tool_name=tool_name, retry_count=retry_count)
         return body.get("result", body) if isinstance(body, dict) else {"raw": body}
+
+    @classmethod
+    def _raise_jsonrpc_error(cls, err_obj: Any, *, tool_name: str = "", retry_count: int = 0) -> None:
+        code = err_obj.get("code") if isinstance(err_obj, dict) else None
+        msg = json.dumps(err_obj)
+        if code in {-32600, -32601, -32602} or (cls._is_permanent_message(msg) and not cls._is_transient_message(msg)):
+            raise NonRetryableWorldError(
+                f"JSON-RPC error from {tool_name}: {msg}",
+                tool_name=tool_name,
+                retry_count=retry_count,
+            )
+        raise WorldClientError(
+            f"Transient JSON-RPC error from {tool_name}: {msg}",
+            tool_name=tool_name,
+            retry_count=retry_count,
+            retryable=True,
+        )
 
     @staticmethod
     def _extract_text(result: dict[str, Any]) -> str:
@@ -182,26 +348,59 @@ class WorldClient:
         return "\n".join(parts) if parts else json.dumps(result)
 
     @classmethod
-    def _unwrap_result(cls, result: Any) -> Any:
+    def _unwrap_result(
+        cls, result: Any, *, tool_name: str = "", retry_count: int = 0
+    ) -> Any:
         unwrapped: Any = result
         if isinstance(result, dict):
             if "structuredContent" in result and result["structuredContent"] is not None:
                 unwrapped = result["structuredContent"]
-            else:
+            elif "content" in result:
                 text = cls._extract_text(result)
+                if not text.strip():
+                    raise WorldClientError(
+                        f"Empty tool text content from {tool_name}",
+                        tool_name=tool_name,
+                        retry_count=retry_count,
+                        retryable=True,
+                    )
                 try:
                     unwrapped = json.loads(text)
                 except json.JSONDecodeError:
                     return text
-        if isinstance(unwrapped, dict) and "data" in unwrapped and (
-            "ok" in unwrapped or "error" in unwrapped or "grade" in unwrapped
-        ):
-            if unwrapped.get("ok") is False:
+            elif "raw" in result and result["raw"] is None:
+                raise WorldClientError(
+                    f"Empty raw response from {tool_name}",
+                    tool_name=tool_name,
+                    retry_count=retry_count,
+                    retryable=True,
+                )
+
+        if isinstance(unwrapped, dict):
+            status_val = unwrapped.get("status")
+            err_val = unwrapped.get("error")
+            has_error_envelope = (
+                unwrapped.get("ok") is False
+                or (err_val is not None and err_val != "")
+                or status_val in {429, 502, 503, 504, "unavailable", "error"}
+            )
+            if has_error_envelope:
                 err_txt = json.dumps(unwrapped)
-                if "503" in err_txt or "temporarily unavailable" in err_txt.lower():
-                    raise WorldClientError(f"Transient tool envelope error: {err_txt}")
-                raise NonRetryableWorldError(f"Tool returned error: {err_txt}")
-            if unwrapped.get("data") is not None:
+                if cls._is_transient_message(err_txt, status_val):
+                    raise WorldClientError(
+                        f"Transient tool envelope error from {tool_name}: {err_txt}",
+                        tool_name=tool_name,
+                        retry_count=retry_count,
+                        retryable=True,
+                    )
+                raise NonRetryableWorldError(
+                    f"Tool {tool_name} returned error: {err_txt}",
+                    tool_name=tool_name,
+                    retry_count=retry_count,
+                )
+            if "data" in unwrapped and unwrapped.get("data") is not None and (
+                "ok" in unwrapped or "error" in unwrapped or "grade" in unwrapped
+            ):
                 return unwrapped["data"]
         return unwrapped
 

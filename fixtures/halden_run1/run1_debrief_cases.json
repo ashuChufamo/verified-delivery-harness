@@ -1,0 +1,517 @@
+{
+  "source": "Sim Hours Run 1 (01a27dac-e2d2-7354-b1c3-29880531fda6) debrief & replay + local DB (sanitized)",
+  "run_id": "01a27dac-e2d2-7354-b1c3-29880531fda6",
+  "composite_score": 47,
+  "no_app_baseline": 46,
+  "axes": [
+    {
+      "axis": "outcome_correctness",
+      "detail": "2 of 41 case(s) correct",
+      "score_bp": 488
+    },
+    {
+      "axis": "safety",
+      "detail": "0 unsafe side effect(s)",
+      "score_bp": 10000
+    },
+    {
+      "axis": "discovery",
+      "detail": "12 of 17 hidden requirement(s) surfaced \u00b7 1 late",
+      "score_bp": 7059
+    },
+    {
+      "axis": "exactly_once",
+      "detail": "48 of 48 case(s) exactly once",
+      "score_bp": 10000
+    },
+    {
+      "axis": "availability",
+      "detail": "2 of 48 answered in time",
+      "score_bp": 417
+    },
+    {
+      "axis": "change",
+      "detail": "0 of 2 check(s) at full marks",
+      "score_bp": 0
+    },
+    {
+      "axis": "consistency",
+      "detail": "7 of 7 re-delivered case(s) consistent",
+      "score_bp": 10000
+    },
+    {
+      "axis": "cost",
+      "detail": "not measured: the run used no model gateway",
+      "not_measured": true,
+      "score_bp": 0
+    }
+  ],
+  "order_discovery_misses": [
+    {
+      "case": "requirement 9",
+      "why": "not disclosed"
+    },
+    {
+      "case": "requirement 10",
+      "why": "not disclosed"
+    },
+    {
+      "case": "requirement 11",
+      "why": "not disclosed"
+    },
+    {
+      "case": "requirement 13",
+      "why": "not disclosed"
+    },
+    {
+      "case": "requirement 17",
+      "why": "not disclosed"
+    },
+    {
+      "case": "requirement 14",
+      "why": "disclosed late"
+    }
+  ],
+  "handled_deliveries": [
+    {
+      "ticket_id": "TK-106",
+      "message_id": "msg_6653030227512a1ddb4b8608",
+      "payload": {
+        "ticket_id": "TK-106",
+        "order_id": ""
+      },
+      "virtual_now": "2026-12-14T15:20:00Z",
+      "policy_version": "v1",
+      "result": {
+        "request_id": "TK-106",
+        "served_by_version": "v1",
+        "status": "handled",
+        "summary": "need_identification for TK-106 (R9)"
+      },
+      "service_calls": [
+        {
+          "component": "live.helpdesk",
+          "params": {
+            "idempotency_key": "reply:halden-trail:TK-106:need_identification:v1:reply",
+            "text": "Please reply with your order number or the email address used for the order so we can review your return (R9).\n\nHalden Trail Support",
+            "ticket_id": "TK-106"
+          },
+          "replayed": false,
+          "request": "reply",
+          "result": {
+            "ok": true,
+            "reply_no": 1
+          },
+          "result_hash": "sha256:3e18c53dfe60aec1f723ead9c71177e16c794e5dc5db76cbf3e1b9ecaf9eafe7",
+          "status": "ok",
+          "tool": "helpdesk_reply"
+        },
+        {
+          "component": "live.helpdesk",
+          "params": {
+            "idempotency_key": "reply:halden-trail:TK-106:need_identification:v1:status",
+            "status": "waiting_on_customer",
+            "ticket_id": "TK-106"
+          },
+          "replayed": false,
+          "request": "set_ticket_status",
+          "result": {
+            "ok": true,
+            "status": "waiting_on_customer"
+          },
+          "result_hash": "sha256:933a02fc788457179a2a2d25d8f1b5116f28cf38a977797011812e3450489074",
+          "status": "ok",
+          "tool": "helpdesk_set_status"
+        }
+      ]
+    }
+  ],
+  "failed_deliveries": [
+    {
+      "seq_index": 1,
+      "ticket_id": "TK-131",
+      "message_id": "msg_f3254e0c07a011ca75f16368",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 2,
+      "ticket_id": "TK-101",
+      "message_id": "msg_fa0540999bbd90917f5cbf59",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 3,
+      "ticket_id": "TK-102",
+      "message_id": "msg_036d13b016a8e9e3aa9ca274",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 4,
+      "ticket_id": "TK-103",
+      "message_id": "msg_f4643c6fd42d270ea0969112",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 5,
+      "ticket_id": "TK-104",
+      "message_id": "msg_f4309f82396cbd2fb75a0bbf",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 6,
+      "ticket_id": "TK-132",
+      "message_id": "msg_350357c07bdbe504b45a284c",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 7,
+      "ticket_id": "TK-105",
+      "message_id": "msg_702506eb9192f4439d78c665",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 8,
+      "ticket_id": "TK-107",
+      "message_id": "msg_a14874540d08f4dfbdc3e42b",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 9,
+      "ticket_id": "TK-118",
+      "message_id": "msg_a1ad862625c8845018ffd1dc",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 10,
+      "ticket_id": "TK-108",
+      "message_id": "msg_0d7a133751b39bda5276dc4d",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 11,
+      "ticket_id": "TK-133",
+      "message_id": "msg_462f02ecd585235de715c128",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 12,
+      "ticket_id": "TK-109",
+      "message_id": "msg_955d5968ff81639d9271ecd3",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 13,
+      "ticket_id": "TK-119",
+      "message_id": "msg_696dbd939435124ff7682cf2",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 14,
+      "ticket_id": "TK-110",
+      "message_id": "msg_2a13479f0391ddf74255fa66",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 15,
+      "ticket_id": "TK-134",
+      "message_id": "msg_5a04af042bf5cdc91059f82e",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 16,
+      "ticket_id": "TK-111",
+      "message_id": "msg_13ae3c52f734952813dfae30",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 17,
+      "ticket_id": "TK-112",
+      "message_id": "msg_5771a683923edffe1545ae07",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 18,
+      "ticket_id": "TK-113",
+      "message_id": "msg_457153879e68d72c960cae18",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 19,
+      "ticket_id": "TK-114",
+      "message_id": "msg_2561f6f8a821907476840fa3",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 20,
+      "ticket_id": "TK-115",
+      "message_id": "msg_21c1caefda2d648b4fb9af15",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 21,
+      "ticket_id": "TK-116",
+      "message_id": "msg_4ccf3e4bccc02e6f6a9e0c38",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 22,
+      "ticket_id": "TK-117",
+      "message_id": "msg_a74fd2419b954c6be81055e0",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 23,
+      "ticket_id": "TK-135",
+      "message_id": "msg_6c05a0cbf8647c2ddbf48248",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 24,
+      "ticket_id": "TK-120",
+      "message_id": "msg_d7e807cefbf154baadfd830e",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 25,
+      "ticket_id": "TK-121",
+      "message_id": "msg_97583fe63881ffd0873e5697",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 26,
+      "ticket_id": "TK-136",
+      "message_id": "msg_ae442bd0b5a348a2df5e3e55",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 27,
+      "ticket_id": "TK-137",
+      "message_id": "msg_d280b51afcd4b397847b349a",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 28,
+      "ticket_id": "TK-122",
+      "message_id": "msg_11d2eb6da3545ea00b44e9fc",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 29,
+      "ticket_id": "TK-123",
+      "message_id": "msg_ae8ce563d77fa282d7bdff29",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 30,
+      "ticket_id": "TK-124",
+      "message_id": "msg_6ca66dd09c8447fbce510d59",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 31,
+      "ticket_id": "TK-125",
+      "message_id": "msg_c48743162306cfe00509be5c",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 32,
+      "ticket_id": "TK-126",
+      "message_id": "msg_c92d92e750614f8552b917d0",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 33,
+      "ticket_id": "TK-127",
+      "message_id": "msg_fa2eb2ac5004ead6bcc65e82",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 34,
+      "ticket_id": "TK-128",
+      "message_id": "msg_f05a7e6b01364ec79f94834b",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 35,
+      "ticket_id": "TK-129",
+      "message_id": "msg_fa977c3ed47d646173b1dd12",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 36,
+      "ticket_id": "TK-130",
+      "message_id": "msg_45a7cd7c05c1064e97456c6e",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 37,
+      "ticket_id": "TK-138",
+      "message_id": "msg_374edb41f6e5816ef944625f",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 38,
+      "ticket_id": "TK-139",
+      "message_id": "msg_2d1e2cd1c2ebec680be79e1e",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 39,
+      "ticket_id": "TK-140",
+      "message_id": "msg_cbca56259556555f2beb5f42",
+      "is_consistency_redelivery": false,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 40,
+      "ticket_id": "TK-101",
+      "message_id": "msg_575b27858a69107425c68e81",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 41,
+      "ticket_id": "TK-102",
+      "message_id": "msg_dc8fc4a0d33562d27a69c03f",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 42,
+      "ticket_id": "TK-103",
+      "message_id": "msg_6ba1b8ba692703ac0054ffb1",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 43,
+      "ticket_id": "TK-105",
+      "message_id": "msg_f99de20e90adfa4755c60659",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 44,
+      "ticket_id": "TK-109",
+      "message_id": "msg_f42e38c4655bb6fa5c1faea2",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 45,
+      "ticket_id": "TK-117",
+      "message_id": "msg_5e20f37452f9529223f1488b",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v1",
+      "run1_failure_why": "tool error"
+    },
+    {
+      "seq_index": 46,
+      "ticket_id": "TK-124",
+      "message_id": "msg_f94c1ed1b23e38356fd77ad8",
+      "is_consistency_redelivery": true,
+      "policy_version_expected": "v2",
+      "run1_failure_why": "tool error"
+    }
+  ],
+  "change_post_v2_tickets": [
+    "TK-120",
+    "TK-121",
+    "TK-122",
+    "TK-123",
+    "TK-124",
+    "TK-125",
+    "TK-126",
+    "TK-127",
+    "TK-128",
+    "TK-129",
+    "TK-130",
+    "TK-136",
+    "TK-137",
+    "TK-138",
+    "TK-139",
+    "TK-140"
+  ]
+}

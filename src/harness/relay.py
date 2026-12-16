@@ -8,6 +8,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from harness.runtime_manager import DeliveryBoundaryError
+
 logger = logging.getLogger(__name__)
 
 ToolInvoker = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -121,6 +123,23 @@ async def handle_relay_item(
         await client.call_tool(
             "endpoint_reply", {"message_id": msg_id, "output": output}, timeout_seconds=15.0
         )
+    except DeliveryBoundaryError as exc:
+        logger.warning("Relay item %s failed at delivery boundary: %s", msg_id, exc)
+        try:
+            await client.call_tool(
+                "endpoint_reply",
+                {
+                    "message_id": msg_id,
+                    "error": {
+                        "code": exc.record.get("failure_category") or "delivery_error",
+                        "message": str(exc.record.get("validation_error") or exc)[:500],
+                        "data": exc.record,
+                    },
+                },
+                timeout_seconds=10.0,
+            )
+        except Exception:
+            pass
     except Exception as exc:
         logger.exception("Relay item %s failed", msg_id)
         try:

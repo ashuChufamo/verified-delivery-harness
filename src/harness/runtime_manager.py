@@ -4,13 +4,32 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from harness.db import HarnessDB, utc_now_iso
+from harness.schema_compat import LiveSchemaValidationError
+from harness.world_client import NonRetryableWorldError, WorldClientError
 
 DeliveryHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+class DeliveryBoundaryError(RuntimeError):
+    """Structured delivery failure raised at the boundary without caching a false handled result."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.record = record
+        super().__init__(
+            f"{record['failure_category']} on {record['request_id']} "
+            f"(version={record['served_by_version']}, tool={record.get('tool_name')}): "
+            f"{record['validation_error']}"
+        )
+
+
+class DeliveryTimeoutBoundaryError(DeliveryBoundaryError, TimeoutError):
+    """Structured delivery timeout preserving `TimeoutError` compatibility."""
 
 
 @dataclass
@@ -180,7 +199,18 @@ class BlueGreenRuntimeManager:
                 slot = state.slots[version]
                 slot.in_flight += 1
 
+        ticket_id_ctx: str | None = str(
+            payload.get("ticket_id") or payload.get("id") or payload.get("subject") or ""
+        ) or None
+        if not ticket_id_ctx and payload.get("approval_id"):
+            pending_ctx = self.db.get_business_operation(
+                f"pending_approval:{product_id}:{payload['approval_id']}"
+            )
+            if isinstance(pending_ctx, dict) and pending_ctx.get("ticket_id"):
+                ticket_id_ctx = str(pending_ctx["ticket_id"])
+
         # 3. Execute handler outside global lock so blue/green switches never block or drop traffic
+        t0 = time.perf_counter()
         try:
             if slot is None:
                 outcome = {
@@ -202,6 +232,20 @@ class BlueGreenRuntimeManager:
                     ),
                     timeout=timeout_seconds,
                 )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            failure_rec = self._classify_and_record_failure(
+                exc=exc,
+                run_id=run_id,
+                request_id=request_id,
+                product_id=product_id,
+                ticket_id=ticket_id_ctx,
+                version=version,
+                elapsed_ms=elapsed_ms,
+            )
+            if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                raise DeliveryTimeoutBoundaryError(failure_rec) from exc
+            raise DeliveryBoundaryError(failure_rec) from exc
         finally:
             if slot is not None:
                 async with self._lock:
@@ -250,3 +294,59 @@ class BlueGreenRuntimeManager:
         with self._file_lock:
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")
+
+    def _classify_and_record_failure(
+        self,
+        *,
+        exc: Exception,
+        run_id: str | None,
+        request_id: str,
+        product_id: str,
+        ticket_id: str | None,
+        version: str,
+        elapsed_ms: float,
+    ) -> dict[str, Any]:
+        tool_name = getattr(exc, "tool_name", None) or getattr(exc, "tool", None)
+        retry_count = int(getattr(exc, "retry_count", 0) or 0)
+        if isinstance(exc, asyncio.TimeoutError):
+            category = "timeout_error"
+            disposition = "failed_retryable"
+            validation_err = f"Delivery handler timed out: {exc}"
+        elif isinstance(exc, LiveSchemaValidationError):
+            category = "validation_error"
+            disposition = "failed_permanent"
+            tool_name = tool_name or exc.tool
+            validation_err = str(exc)
+        elif isinstance(exc, NonRetryableWorldError):
+            category = "permanent_world_error"
+            disposition = "failed_permanent"
+            validation_err = str(exc)
+        elif isinstance(exc, WorldClientError):
+            category = "transient_world_error" if exc.retryable else "permanent_world_error"
+            disposition = "failed_retryable" if exc.retryable else "failed_permanent"
+            validation_err = str(exc)
+        else:
+            category = "operational_error"
+            disposition = "failed_permanent"
+            validation_err = f"{type(exc).__name__}: {exc}"
+
+        rec = self.db.record_delivery_failure(
+            run_id=run_id,
+            request_id=request_id,
+            product_id=product_id,
+            ticket_id=ticket_id,
+            served_by_version=version,
+            tool_name=str(tool_name) if tool_name else None,
+            failure_category=category,
+            validation_error=validation_err,
+            retry_count=retry_count,
+            elapsed_ms=elapsed_ms,
+            disposition=disposition,
+        )
+        fail_dir = self.deliveries_dir / "failures"
+        fail_dir.mkdir(parents=True, exist_ok=True)
+        fail_target = fail_dir / f"{run_id or 'default'}.jsonl"
+        with self._file_lock:
+            with fail_target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        return rec
