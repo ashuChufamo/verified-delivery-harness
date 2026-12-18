@@ -233,9 +233,20 @@ def test_front_door_end_to_end_and_blue_green(tmp_path: Path):
 
 
 def test_friday_commit_gate_blocks_before_launch(tmp_path: Path):
+    from datetime import datetime, timezone
     from harness.git_ops import HarnessGitManager
 
     cfg = _make_config(tmp_path)
     gm = HarnessGitManager(cfg)
     with pytest.raises(GitOpsError, match="Blocked Friday product commit"):
-        gm.check_friday_timestamp_gate("Friday Client", is_friday_scenario=True)
+        gm.check_friday_timestamp_gate(
+            "Friday Client",
+            is_friday_scenario=True,
+            now_utc=datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc),
+        )
+    # After 2026-12-18 06:00 UTC the gate must allow Friday commits.
+    gm.check_friday_timestamp_gate(
+        "Friday Client",
+        is_friday_scenario=True,
+        now_utc=datetime(2026, 12, 18, 6, 0, 0, tzinfo=timezone.utc),
+    )

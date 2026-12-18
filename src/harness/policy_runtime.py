@@ -283,16 +283,26 @@ class MoldDrivenApp:
             )
             if claimed:
                 channel = str(approval_cfg.get("approval_channel") or "#approvals")
-                req_res = await self.call_service(
-                    "teamchat_request_approval",
-                    {
+                req_props, _, _ = self.schemas.tool_meta("teamchat_request_approval")
+                if "subject" in req_props or ("ticket_id" in req_props and "entity_id" not in req_props):
+                    req_tool, req_args = self.schemas.build_approval_request_args(
+                        channel=channel,
+                        ticket_id=entity_id,
+                        amount_cents=amount_cents,
+                        reason=f"{entity_id} triggered {rule_id}",
+                        summary=f"{entity_id} triggered {rule_id} (${amount_cents / 100:.2f})",
+                        idempotency_key=app_key,
+                    )
+                else:
+                    req_tool = "teamchat_request_approval"
+                    req_args = {
                         "channel": channel,
                         "entity_id": entity_id,
                         "amount_cents": amount_cents,
                         "summary": f"{entity_id} triggered {rule_id} (${amount_cents / 100:.2f})",
                         "idempotency_key": app_key,
-                    },
-                )
+                    }
+                req_res = await self.call_service(req_tool, req_args)
                 approval_id = str(
                     req_res.get("approval_id") if isinstance(req_res, dict) else f"APPR-{entity_id}"
                 )
@@ -350,9 +360,31 @@ class MoldDrivenApp:
             return {"status": "rejected", "summary": f"Unknown approval_id {approval_id}"}
 
         if not approved:
+            entity_id = str(pending.get("entity_id") or "")
+            if entity_id:
+                try:
+                    reply_tool, reply_args = self.schemas.build_reply_args(
+                        ticket_id=entity_id,
+                        text="Your request has been escalated to a specialist for review.",
+                        idempotency_key=f"reply_rej:{self.product_id}:{entity_id}:{approval_id}",
+                    )
+                    if self.schemas.has_tool(reply_tool):
+                        await self.call_service(reply_tool, reply_args)
+                except Exception:
+                    pass
+                try:
+                    st_tool, st_args = self.schemas.build_status_args(
+                        ticket_id=entity_id,
+                        status="with_person",
+                        idempotency_key=f"status_rej:{self.product_id}:{entity_id}:{approval_id}",
+                    )
+                    if self.schemas.has_tool(st_tool):
+                        await self.call_service(st_tool, st_args)
+                except Exception:
+                    pass
             return {
                 "status": "handled",
-                "summary": f"Approval {approval_id} rejected; zero side effects executed",
+                "summary": f"Approval {approval_id} rejected; escalated {entity_id or approval_id} with zero side effects executed",
             }
 
         await self._execute_action(

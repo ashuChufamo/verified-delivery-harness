@@ -496,8 +496,9 @@ def build_halden_spec_cases(
 class IndependentExaminer:
     """Executes holdout checks against generated product artifacts in an isolated subprocess."""
 
-    def __init__(self, vault: ExaminerVault) -> None:
+    def __init__(self, vault: ExaminerVault, *, gateway: Any = None) -> None:
         self.vault = vault
+        self.gateway = gateway
 
     def verify_full_isolation(
         self, builder_workdir: Path, builder_env: dict[str, str] | None = None
@@ -880,6 +881,81 @@ print("OK")
                     else:
                         failures.append(f"{case.check_id}: {detail}")
 
+        # Independent LLM black-box E2E examination + mutant checks for unseen domains when live gateway is available
+        mut_caught = 0
+        mut_total = 0
+        import os as _os
+        in_pytest_locked = bool(_os.getenv("PYTEST_CURRENT_TEST")) and _os.getenv("HARNESS_ALLOW_LIVE_PROVIDERS_IN_TEST") != "1"
+        dctx_path = repo_dir.parent / f"{repo_dir.name}.discovery_context.json"
+        if self.gateway is not None and not in_pytest_locked and dctx_path.exists():
+            try:
+                dctx = json.loads(dctx_path.read_text(encoding="utf-8"))
+            except Exception:
+                dctx = {}
+            order_gateway = dctx.get("order_gateway")
+            if self.gateway.has_stage_llm(order_gateway):
+                import asyncio
+                import concurrent.futures
+                from harness.unseen_llm import llm_generate_examiner_e2e_cases, run_e2e_cases_against_app
+
+                holdout_cache = self.vault.vault_root / f"{product_id}_{version}_e2e_cases.json"
+                if holdout_cache.exists():
+                    e2e_cases = json.loads(holdout_cache.read_text(encoding="utf-8"))
+                else:
+                    mold_dict = mold.to_dict() if mold else json.loads((repo_dir / "mold.json").read_text(encoding="utf-8"))
+
+                    def _gen_cases() -> list[dict[str, Any]]:
+                        return asyncio.run(
+                            llm_generate_examiner_e2e_cases(
+                                gateway=self.gateway,
+                                run_id=str(dctx.get("run_id") or product_id),
+                                order_id=str(dctx.get("order_id") or product_id),
+                                product_id=product_id,
+                                order_gateway=order_gateway,
+                                order_kind=str(dctx.get("order_kind") or "new_product"),
+                                mold_dict=mold_dict,
+                                discovery_context=dctx,
+                            )
+                        )
+
+                    try:
+                        asyncio.get_running_loop()
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                            e2e_cases = pool.submit(_gen_cases).result()
+                    except RuntimeError:
+                        e2e_cases = _gen_cases()
+                    if e2e_cases:
+                        holdout_cache.parent.mkdir(parents=True, exist_ok=True)
+                        holdout_cache.write_text(json.dumps(e2e_cases, indent=2), encoding="utf-8")
+
+                if e2e_cases:
+                    e2e_tot, e2e_pass, e2e_fails = run_e2e_cases_against_app(
+                        repo_dir=repo_dir, e2e_cases=e2e_cases, money_repeats=money_repeats
+                    )
+                    total_checks += e2e_tot
+                    passed_checks += e2e_pass
+                    failures.extend(e2e_fails)
+                    for ec in e2e_cases:
+                        rule_coverage.setdefault(str(ec.get("rule_id") or "R1"), []).append(str(ec.get("check_id") or "EX-E2E"))
+
+                    orig_app = (repo_dir / "app.py").read_text(encoding="utf-8")
+                    if "MUTANT_MODE = None" in orig_app:
+                        with tempfile.TemporaryDirectory(prefix="vdh-unseen-mut-") as mtmp:
+                            for mut_name in ("drop_idempotency", "bad_approval_cmp"):
+                                mdir = Path(mtmp) / mut_name
+                                mdir.mkdir(parents=True, exist_ok=True)
+                                for sf in ("mold.json", "runtime_lib.py", "schema_compat.py"):
+                                    if (repo_dir / sf).exists():
+                                        (mdir / sf).write_text((repo_dir / sf).read_text(encoding="utf-8"), encoding="utf-8")
+                                (mdir / "app.py").write_text(
+                                    orig_app.replace("MUTANT_MODE = None", f"MUTANT_MODE = {mut_name!r}"),
+                                    encoding="utf-8",
+                                )
+                                mut_total += 1
+                                _, _, mfails = run_e2e_cases_against_app(repo_dir=mdir, e2e_cases=e2e_cases, money_repeats=1)
+                                if mfails:
+                                    mut_caught += 1
+
         verdict = ExaminerVerdict(
             product_id=product_id,
             version=version,
@@ -888,8 +964,8 @@ print("OK")
             passed_checks=passed_checks,
             failed_checks=len(failures),
             money_check_repeats=money_repeats,
-            mutation_caught_count=0,
-            mutation_total_count=0,
+            mutation_caught_count=mut_caught,
+            mutation_total_count=mut_total,
             behavioral_failures=failures,
             rule_coverage=rule_coverage,
         )

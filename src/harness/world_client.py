@@ -186,7 +186,7 @@ class WorldClient:
         params: dict[str, Any],
         *,
         use_app_token: bool = False,
-        max_attempts: int = 4,
+        max_attempts: int = 7,
         timeout_seconds: float = 20.0,
         deadline_seconds: float | None = None,
         expect_tool_envelope: bool = False,
@@ -281,7 +281,7 @@ class WorldClient:
                     )
                 if attempt == max_attempts:
                     break
-                delay = min(0.25 * (2 ** (attempt - 1)), 2.0)
+                delay = min(0.5 * (2 ** (attempt - 1)), 3.5)
                 if deadline_seconds is not None:
                     remaining = deadline_seconds - (time.perf_counter() - started)
                     if remaining <= 0.05:
@@ -331,7 +331,7 @@ class WorldClient:
         arguments: dict[str, Any] | None = None,
         *,
         use_app_token: bool = False,
-        max_attempts: int = 4,
+        max_attempts: int = 7,
         timeout_seconds: float = 20.0,
         deadline_seconds: float | None = None,
     ) -> Any:

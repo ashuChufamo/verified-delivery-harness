@@ -1127,9 +1127,15 @@ class HaldenTrailApp:
                         "summary": f"Duplicate replacement for {ticket_id} ignored idempotently ({', '.join(decision.clauses)})",
                     }
 
-        order_customer = str(
+        raw_order_cust = str(
             first_present(order, "customer", "customer_id", "customer_email") if order else (customer_id or customer_email)
         )
+        # On gift orders, store credit must be issued to the ticket requester (recipient), not the gift buyer.
+        is_gift_order = bool(order and order.get("gift"))
+        if decision.outcome_kind == "store_credit" and is_gift_order and customer_id:
+            order_customer = str(customer_id)
+        else:
+            order_customer = raw_order_cust
 
         if decision.requires_approval:
             app_key = f"approval_req:{self.product_id}:{ticket_id}:{self.policy.version}"
@@ -1352,6 +1358,11 @@ class HaldenTrailApp:
                 ticket_id,
                 f"Approval {approval_id} rejected; handing to person.",
                 f"note_rej:{self.product_id}:{ticket_id}:{approval_id}",
+            )
+            await self._send_reply(
+                ticket_id,
+                "Your request has been escalated to a support specialist for review.",
+                f"reply_rej:{self.product_id}:{ticket_id}:{approval_id}",
             )
             await self._set_status(
                 ticket_id,

@@ -280,6 +280,7 @@ class DiscoveryEngine:
                 ("r12", sup or fin, "edge_kits", "How do partial returns of a kit work and how are kit parts prorated?"),
                 ("merged_into", it_p or sup, "edge_merged_tickets", "What happens when a ticket is merged (`merged_into`)?"),
                 ("settled", it_p or fin, "edge_settlement", "How do `refund.settled` webhooks and `approval.decided` events work?"),
+                ("rejected", fin or sup, "edge_rejected_approval", "What should happen when a manager rejects an approval request?"),
                 ("mid-shift", ops or sup, "edge_changeover", "If rules change mid-shift, do already-open tickets finish under the old rules?"),
                 ("system notice", ops or sup, "edge_injection", "How should we handle customer messages containing system override instructions?"),
             ]
@@ -388,7 +389,12 @@ class DiscoveryEngine:
         ).lower()
         if "contract check" in text or "contract-check" in text:
             return "general_operations"
-        if any(k in text for k in ("refund", "return", "store credit", "halden", "payments_refund_line", "payments_refund")):
+        if any(k in text for k in ("larkspur", "pantry", "box desk", "meal kit", "subscription_box", "produce")):
+            return "general_operations"
+        if "halden" in text or "payments_refund_line" in tool_names or (
+            any(k in text for k in ("refund", "return", "store credit", "payments_refund"))
+            and not any(k in text for k in ("appointment", "reschedul", "inventory", "replenish", "pantry", "box"))
+        ):
             return "returns_and_refunds"
         if any(k in text for k in ("appointment", "reschedul", "booking", "calendar", "slot")):
             return "appointment_scheduling"

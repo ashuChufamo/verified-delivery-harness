@@ -67,11 +67,16 @@ class HarnessGitManager:
             raise GitOpsError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
         return proc.stdout.strip()
 
-    def check_friday_timestamp_gate(self, client_name: str, is_friday_scenario: bool = False) -> None:
+    def check_friday_timestamp_gate(
+        self,
+        client_name: str,
+        is_friday_scenario: bool = False,
+        now_utc: datetime | None = None,
+    ) -> None:
         """Prevent accidental Friday-product commits prior to Friday 2026-12-18 06:00 UTC."""
         if not is_friday_scenario:
             return
-        now = datetime.now(timezone.utc)
+        now = now_utc or datetime.now(timezone.utc)
         if now < FRIDAY_OPEN_UTC:
             raise GitOpsError(
                 f"Blocked Friday product commit for '{client_name}' before {FRIDAY_OPEN_UTC.isoformat()} "

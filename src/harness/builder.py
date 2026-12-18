@@ -432,6 +432,27 @@ class StandaloneMoldRuntime:
 class AutonomousBuilder:
     """Synthesizes standalone executable product code directly from a validated Mold."""
 
+    def __init__(self, *, gateway: Any = None, examiner: Any = None, config: Any = None) -> None:
+        self.gateway = gateway
+        self.examiner = examiner
+        self.config = config
+
+    @staticmethod
+    def _run_coro_sync(coro_fn: Any) -> Any:
+        import asyncio
+        import concurrent.futures
+
+        try:
+            asyncio.get_running_loop()
+            in_loop = True
+        except RuntimeError:
+            in_loop = False
+
+        if not in_loop:
+            return asyncio.run(coro_fn())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(coro_fn())).result()
+
     def analyze_and_plan(self, mold: Mold) -> dict[str, Any]:
         validate_mold(mold)
         return {
@@ -486,6 +507,90 @@ class AutonomousBuilder:
             (repo_dir / "halden_engine.py").write_text(halden_src, encoding="utf-8")
 
         mutant_line = f"MUTANT_MODE = {broken_mutant_mode!r}" if broken_mutant_mode else "MUTANT_MODE = None"
+
+        import os
+        in_pytest_locked = bool(os.getenv("PYTEST_CURRENT_TEST")) and os.getenv("HARNESS_ALLOW_LIVE_PROVIDERS_IN_TEST") != "1"
+        dctx_path = repo_dir.parent / f"{repo_dir.name}.discovery_context.json"
+        if (
+            mold.domain != "returns_and_refunds"
+            and self.gateway is not None
+            and not broken_mutant_mode
+            and not in_pytest_locked
+            and dctx_path.exists()
+        ):
+            try:
+                dctx = json.loads(dctx_path.read_text(encoding="utf-8"))
+            except Exception:
+                dctx = {}
+            order_gateway = dctx.get("order_gateway")
+            if self.gateway.has_stage_llm(order_gateway):
+                from harness.unseen_llm import llm_synthesize_standalone_app, run_standalone_smoke_check
+
+                mold_dict = mold.to_dict()
+                prior_code: str | None = None
+                repair_feedback: str | None = None
+                for attempt in range(2):
+                    code, err = self._run_coro_sync(
+                        lambda pc=prior_code, rf=repair_feedback: llm_synthesize_standalone_app(
+                            gateway=self.gateway,
+                            run_id=str(dctx.get("run_id") or order_id),
+                            order_id=order_id,
+                            product_id=mold.product_id,
+                            version=mold.version,
+                            order_gateway=order_gateway,
+                            order_kind=str(dctx.get("order_kind") or "new_product"),
+                            mold_dict=mold_dict,
+                            discovery_context=dctx,
+                            prior_app_code=pc,
+                            repair_feedback=rf,
+                        )
+                    )
+                    if not code:
+                        repair_feedback = f"Code synthesis validation failed: {err}"
+                        continue
+                    app_path.write_text(code, encoding="utf-8")
+                    smoke_ok, smoke_msg = run_standalone_smoke_check(repo_dir)
+                    if not smoke_ok:
+                        prior_code = code
+                        repair_feedback = f"Standalone runtime smoke failed: {smoke_msg}"
+                        continue
+                    if self.examiner is not None:
+                        verdict, _ = self.examiner._examine_unseen_mold(
+                            product_id=mold.product_id,
+                            version=mold.version,
+                            repo_dir=repo_dir,
+                            src_root=Path(__file__).resolve().parent.parent,
+                            mold=mold,
+                            money_repeats=2,
+                        )
+                        if not verdict.passed:
+                            prior_code = code
+                            repair_feedback = "; ".join(verdict.behavioral_failures[:5])
+                            continue
+                    mold.learned_params["generated_with_llm"] = True
+                    mold.learned_params["generated_app_path"] = str(app_path)
+                    mold_json_data = json.loads(mold_json_path.read_text(encoding="utf-8"))
+                    mold_json_data["generated_with_llm"] = True
+                    mold_json_data["generated_app_path"] = str(app_path)
+                    mold_json_data.setdefault("learned_params", {})["generated_with_llm"] = True
+                    mold_json_data["learned_params"]["generated_app_path"] = str(app_path)
+                    mold_json_path.write_text(json.dumps(mold_json_data, indent=2), encoding="utf-8")
+                    smoke_code = f'''"""Generated standalone smoke test (zero dependency on harness source tree)."""
+import app
+
+def test_standalone_mold_and_eval():
+    mold = app.load_mold()
+    assert mold["product_id"] == {mold.product_id!r}
+    assert mold["version"] == {mold.version!r}
+'''
+                    smoke_path.write_text(smoke_code, encoding="utf-8")
+                    return BuildArtifact(
+                        repo_dir=repo_dir,
+                        app_path=app_path,
+                        runtime_lib_path=runtime_lib_path,
+                        mold_path=mold_json_path,
+                        smoke_test_path=smoke_path,
+                    )
 
         if mold.domain == "returns_and_refunds":
             app_code = f'''"""Standalone generated product application for {mold.product_id} ({mold.version})."""

@@ -61,8 +61,8 @@ class OrderPipeline:
         self.router = router
         self.gateway = ModelGatewayClient(config, budget_guard, ledger, router)
         self.examiner_vault = examiner_vault
-        self.examiner = IndependentExaminer(examiner_vault)
-        self.builder = AutonomousBuilder()
+        self.examiner = IndependentExaminer(examiner_vault, gateway=self.gateway)
+        self.builder = AutonomousBuilder(gateway=self.gateway, examiner=self.examiner, config=config)
         self.git_manager = git_manager
         self.runtime_manager = runtime_manager
         self.service_caller_factory = service_caller_factory
@@ -98,7 +98,7 @@ class OrderPipeline:
                 else {"product_id": product_id, "version": version, "domain": "returns_and_refunds"}
             )
             world_client = self._build_world_client(order["world"] or {}, product_id, rel["run_id"])
-            handler = self._build_delivery_handler(product_id, version, mold, order, world_client)
+            handler = self._select_delivery_handler(product_id, version, mold, order, world_client)
             self.runtime_manager.rehydrate_slot(
                 product_id=product_id,
                 version=version,
@@ -108,6 +108,162 @@ class OrderPipeline:
                 handler=handler,
                 is_live=bool(rel["is_live"]),
             )
+
+    def _select_delivery_handler(
+        self,
+        product_id: str,
+        version: str,
+        mold: dict[str, Any],
+        order: dict[str, Any],
+        world_client: WorldClient | None,
+    ) -> DeliveryHandler:
+        """Load standalone LLM-synthesized GeneratedProductApp for unseen domains, else built-in runtime."""
+        is_llm_gen = bool(
+            mold.get("generated_with_llm")
+            or (mold.get("learned_params") or {}).get("generated_with_llm")
+        )
+        if mold.get("domain") != "returns_and_refunds" and is_llm_gen:
+            app_path_raw = mold.get("generated_app_path") or (mold.get("learned_params") or {}).get("generated_app_path")
+            safe_id = slugify_product_id(order.get("client_name") or product_id, order["order_id"])
+            cand_paths = [
+                Path(str(app_path_raw)) if app_path_raw else Path("__missing__"),
+                self.config.workdir / "products" / safe_id / "app.py",
+                self.config.workdir / "products" / product_id / "app.py",
+            ]
+            app_file = next((p for p in cand_paths if p.exists() and p.is_file()), None)
+            if app_file is not None:
+                import importlib.util
+                import sys
+
+                repo_str = str(app_file.parent)
+                if repo_str not in sys.path:
+                    sys.path.insert(0, repo_str)
+                spec = importlib.util.spec_from_file_location(f"gen_app_{product_id}_{version}", str(app_file))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+
+                    async def _call_service(tool_name: str, args: dict[str, Any]) -> Any:
+                        if self.service_caller_factory is not None:
+                            fn = self.service_caller_factory(order)
+                            return await fn(tool_name, args)
+                        if world_client is None:
+                            raise RuntimeError(f"No world client available for {tool_name}")
+                        return await world_client.call_tool(tool_name, args, use_app_token=True)
+
+                    rt = mod.create_runtime(self.db, _call_service)
+
+                    async def _handle_gen(ctx: dict[str, Any]) -> dict[str, Any]:
+                        return await rt.handle_delivery(ctx)
+
+                    return _handle_gen
+        return self._build_delivery_handler(product_id, version, mold, order, world_client)
+
+    async def _synthesize_discovery_with_llm(
+        self,
+        *,
+        order: dict[str, Any],
+        world_client: WorldClient | None,
+        ctx: dict[str, Any],
+    ) -> list[dict[str, Any]] | None:
+        """Persist raw discovery context, run adaptive LLM follow-ups, and synthesize rules."""
+        from harness.unseen_llm import run_llm_discovery_followups_and_analysis
+
+        order_id = str(order["order_id"])
+        run_id = str(order["run_id"])
+        product_id = str(order["product_id"])
+        order_kind = str(order.get("kind") or "new_product")
+        client_name = str(order.get("client_name") or product_id)
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in product_id.lower()).strip("-")
+
+        tools = list(ctx.get("tools") or ctx.get("discovered_tools") or [])
+        if not tools and world_client is not None:
+            try:
+                tools = await world_client.list_tools()
+            except Exception:
+                tools = []
+
+        brief = dict(ctx.get("brief") or {})
+        policy_pages = list(ctx.get("policy_pages") or [])
+        transcript_raw = list(ctx.get("transcript") or [])
+        qa_pairs: list[dict[str, Any]] = []
+        for item in transcript_raw:
+            if isinstance(item, dict):
+                qa_pairs.append(item)
+            elif hasattr(item, "person_id"):
+                qa_pairs.append(
+                    {
+                        "question_id": getattr(item, "question_id", ""),
+                        "person_id": getattr(item, "person_id", ""),
+                        "role": getattr(item, "role", ""),
+                        "topic": getattr(item, "topic", ""),
+                        "question": getattr(item, "question", ""),
+                        "answer": getattr(item, "answer", ""),
+                    }
+                )
+
+        people = DiscoveryEngine._extract_people(brief)
+        order_gateway = order.get("model_gateway")
+
+        async def _ask_followup(
+            person_id: str, role: str, round_num: int, topic: str, question: str
+        ) -> dict[str, Any] | None:
+            if world_client is None:
+                return None
+            try:
+                ans_raw = await world_client.ask_person(person_id, question)
+                ans = str(ans_raw.get("answer") or ans_raw.get("response") or ans_raw) if isinstance(ans_raw, dict) else str(ans_raw)
+                return {
+                    "question_id": f"QF-{len(qa_pairs) + 1}",
+                    "person_id": person_id,
+                    "role": role,
+                    "round_num": round_num,
+                    "topic": topic,
+                    "question": question,
+                    "answer": ans,
+                }
+            except Exception:
+                return None
+
+        llm_result: dict[str, Any] = {}
+        if self.gateway.has_stage_llm(order_gateway):
+            llm_result = await run_llm_discovery_followups_and_analysis(
+                gateway=self.gateway,
+                run_id=run_id,
+                order_id=order_id,
+                product_id=product_id,
+                order_gateway=order_gateway,
+                order_kind=order_kind,
+                client_name=client_name,
+                request_text=str(order.get("request_text") or ""),
+                brief=brief,
+                people=people,
+                tools=tools,
+                policy_pages=policy_pages,
+                qa_pairs=qa_pairs,
+                ask_once_fn=_ask_followup,
+            )
+
+        ctx_path = self.config.workdir / "products" / f"{safe_id}.discovery_context.json"
+        ctx_path.parent.mkdir(parents=True, exist_ok=True)
+        ctx_payload = {
+            "product_id": product_id,
+            "order_id": order_id,
+            "run_id": run_id,
+            "order_kind": order_kind,
+            "client_name": client_name,
+            "request_text": str(order.get("request_text") or ""),
+            "order_gateway": order_gateway,
+            "brief": brief,
+            "tools": tools,
+            "policy_pages": policy_pages,
+            "qa_pairs": qa_pairs,
+            "llm_analysis": llm_result,
+        }
+        ctx_path.write_text(json.dumps(ctx_payload, indent=2), encoding="utf-8")
+
+        rules = llm_result.get("rules") if isinstance(llm_result, dict) else None
+        return rules if isinstance(rules, list) and rules else None
 
     async def run_order(self, order: dict[str, Any]) -> None:
         order_id = order["order_id"]
@@ -318,7 +474,7 @@ class OrderPipeline:
             t3 = time.perf_counter()
             deploy_route = self.router.route_stage(stage="deploy", order_kind=kind)
             mold_dict = mold.to_dict()
-            handler = self._build_delivery_handler(product_id, version, mold_dict, order, world_client)
+            handler = self._select_delivery_handler(product_id, version, mold_dict, order, world_client)
 
             hc_fn = None
             if self.health_check_override is not None:
@@ -484,6 +640,11 @@ class OrderPipeline:
             return brief, len(transcript), mold
 
         async def _gateway_synthesize(ctx: dict[str, Any]) -> list[dict[str, Any]] | None:
+            return await self._synthesize_discovery_with_llm(
+                order=order,
+                world_client=world_client,
+                ctx=ctx,
+            )
             openai_url, _, api_key = self.gateway.resolve_endpoints(order.get("model_gateway"))
             if not openai_url or not api_key:
                 return None
