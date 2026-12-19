@@ -177,6 +177,7 @@ class WorldClient:
                 "ticket_merged",
                 "already_settled",
                 "validation",
+                "unknown_tool",
             )
         )
 
@@ -565,11 +566,23 @@ class WorldClient:
         else:
             try:
                 answer = await self.call_tool(
-                    "ask_person", {"persona_id": person_id, "question": q_clamped}, use_app_token=False
+                    "ask_person",
+                    {"persona_id": person_id, "question": q_clamped},
+                    use_app_token=False,
+                    max_attempts=3,
+                    timeout_seconds=45.0,
+                    deadline_seconds=50.0,
                 )
             except WorldClientError:
+                if names and "world_ask" not in names:
+                    raise
                 answer = await self.call_tool(
-                    "world_ask", {"person_id": person_id, "question": q_clamped}, use_app_token=False
+                    "world_ask",
+                    {"person_id": person_id, "question": q_clamped},
+                    use_app_token=False,
+                    max_attempts=3,
+                    timeout_seconds=30.0,
+                    deadline_seconds=35.0,
                 )
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         entry = {
