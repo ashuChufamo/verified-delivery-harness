@@ -307,7 +307,9 @@ class WorldClient:
 
     async def list_world_tools(self, *, use_app_token: bool = False) -> list[dict[str, Any]]:
         """Dynamically discover scenario service schemas via MCP tools/list."""
-        res = await self._post_rpc("tools/list", {}, use_app_token=use_app_token, tool_label="tools/list")
+        res = await self._post_rpc(
+            "tools/list", {}, use_app_token=use_app_token, max_attempts=7, timeout_seconds=45.0, tool_label="tools/list"
+        )
         if isinstance(res, dict) and isinstance(res.get("tools"), list):
             tools = list(res["tools"])
             self._tool_names = {str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name")}
@@ -531,22 +533,23 @@ class WorldClient:
         names = self._tool_names or set()
         if "view" in names and "world_brief" not in names:
             self._ask_tool = "ask_person"
-            return await self.call_tool("view", {}, use_app_token=False)
+            return await self.call_tool("view", {}, use_app_token=False, max_attempts=5, timeout_seconds=45.0)
         if "world_brief" in names and "view" not in names:
             self._ask_tool = "world_ask"
-            return await self.call_tool("world_brief", {}, use_app_token=False)
+            return await self.call_tool("world_brief", {}, use_app_token=False, max_attempts=5, timeout_seconds=45.0)
 
         # Heuristic when tools/list only listed scenario domain tools
         prefer_view = "simhours.10academy.org" in self.mcp_url
         first, second = ("view", "world_brief") if prefer_view else ("world_brief", "view")
         try:
-            res = await self.call_tool(first, {}, use_app_token=False)
+            res = await self.call_tool(first, {}, use_app_token=False, max_attempts=5, timeout_seconds=45.0)
             if isinstance(res, dict) and any(k in res for k in ("people", "personas", "brief", "request_text", "phase")):
                 self._ask_tool = "ask_person" if first == "view" else "world_ask"
                 return res
         except WorldClientError:
-            pass
-        res2 = await self.call_tool(second, {}, use_app_token=False)
+            if names and second not in names:
+                raise
+        res2 = await self.call_tool(second, {}, use_app_token=False, max_attempts=3, timeout_seconds=30.0)
         self._ask_tool = "ask_person" if second == "view" else "world_ask"
         return res2
 

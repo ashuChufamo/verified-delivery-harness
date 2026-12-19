@@ -145,7 +145,15 @@ class DiscoveryEngine:
             except Exception:
                 pass
 
-        brief_raw = await brief_fn()
+        try:
+            brief_raw = await brief_fn()
+        except Exception as exc:
+            brief_raw = {
+                "request_text": request_text,
+                "people": [],
+                "mode": "partial_brief_unavailable",
+                "discovery_warning": str(exc),
+            }
         brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
         people = self._extract_people(brief)
 
