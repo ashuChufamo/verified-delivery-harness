@@ -138,6 +138,12 @@ class OrderPipeline:
                 repo_str = str(app_file.parent)
                 if repo_str not in sys.path:
                     sys.path.insert(0, repo_str)
+                # Generated apps across products/versions share module names
+                # (generic_engine, runtime_lib, ...). Evict cached copies so each
+                # app resolves sibling modules from its own repo dir, not a
+                # stale module imported by an earlier product or release.
+                for mod_name in ("generic_engine", "halden_engine", "runtime_lib", "schema_compat", "app"):
+                    sys.modules.pop(mod_name, None)
                 spec = importlib.util.spec_from_file_location(f"gen_app_{product_id}_{version}", str(app_file))
                 if spec is not None and spec.loader is not None:
                     mod = importlib.util.module_from_spec(spec)

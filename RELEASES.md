@@ -16,3 +16,4 @@
 | larkspur-pantry | v2 | `9cf2e4a248da06656096180adda07bed03ae6ecb` | 2026-12-19T13:22:41.051390+00:00 | `01a28e65-5d85-7716-aac4-c22525b67104` | https://github.com/ashuChufamo/verified-delivery-harness |
 | contract-check-shop | v1 | `4f9bb4047c1e965c010761a621f25d805718bd66` | 2026-12-19T17:18:20.349079+00:00 | `01a28f4e-0ef8-72bc-b3ac-2592de9f27b1` | https://github.com/ashuChufamo/verified-delivery-harness |
 | larkspur-pantry | v1 | `f6c77891305025ccfe82e0a8be4caa63cf9b5171` | 2026-12-19T18:24:40.901599+00:00 | `01a28f87-6ed4-730a-aecb-2f83c206159c` | https://github.com/ashuChufamo/verified-delivery-harness |
+| larkspur-pantry | v1 | `3b140db22b15b36a414bb204e3933fbf76bfd079` | 2026-12-19T20:14:12.049669+00:00 | `01a28fef-be8d-73d3-a51f-f019fdb68b54` | https://github.com/ashuChufamo/verified-delivery-harness |

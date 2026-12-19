@@ -369,6 +369,10 @@ class GenericOpsApp:
                     raw = unwrap_data_envelope(await self._call(ttool, {"ticket_id": ticket_id}), tool=ttool)
                     if isinstance(raw, dict):
                         ev_ticket = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
+                        for k, v in raw.items():
+                            if k != "ticket" and isinstance(v, (str, int, float, bool)) and v not in ("", 0):
+                                if not ev_ticket.get(k):
+                                    ev_ticket[k] = v
                 except Exception:
                     ev_ticket = {}
             ev_text = str(first_present(ev_ticket, "text", "message", "body", default="") or "").lower()
@@ -419,6 +423,14 @@ class GenericOpsApp:
                         candidate = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
                         if candidate:
                             ticket = candidate
+                            # Worlds sometimes carry the real fields at the top
+                            # level of the envelope while the nested ticket dict
+                            # is sparse (e.g. kind/status only) — backfill any
+                            # missing or empty scalar fields from the envelope.
+                            for k, v in raw.items():
+                                if k != "ticket" and isinstance(v, (str, int, float, bool)) and v not in ("", 0):
+                                    if not ticket.get(k):
+                                        ticket[k] = v
                             break
                 except Exception:
                     if _attempt:
@@ -504,6 +516,19 @@ class GenericOpsApp:
                         return sid
             except Exception:
                 pass
+        sgtool = self._sub_get_tool()
+        if sgtool:
+            cand = [c for c in (order_id, customer, (ticket.get("customer") if isinstance(ticket, dict) else None)) if c]
+            for cand_id in dict.fromkeys(cand):
+                try:
+                    sg_res = unwrap_data_envelope(await self._call(sgtool, {"subscription_id": str(cand_id)}), tool=sgtool)
+                    if isinstance(sg_res, dict) and sg_res:
+                        sg_rec = sg_res.get("subscription") if isinstance(sg_res.get("subscription"), dict) else sg_res
+                        sid = first_present(sg_rec, "subscription_id", "sub_id", "id", default=None) or _deep_find_str(sg_res, ("subscription",))
+                        if sid:
+                            return str(sid)
+                except Exception:
+                    continue
         stool = self._orders_search_tool()
         starget = customer or (ticket.get("customer") if isinstance(ticket, dict) else None)
         if stool and starget:
