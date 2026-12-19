@@ -12,9 +12,17 @@ _TOOLS = [
     "helpdesk_get_ticket",
     "helpdesk_reply",
     "helpdesk_set_status",
+    "helpdesk_search",
     "orders_get",
+    "orders_search",
+    "orders_get_subscription",
+    "orders_update_address",
     "payments_get",
     "payments_refund",
+    "subscription_skip",
+    "subscription_pause",
+    "subscription_swap",
+    "subscription_cancel",
     "teamchat_request_approval",
     "teamchat_post",
 ]
@@ -203,3 +211,102 @@ def test_approval_decision_does_not_pay_until_photo_arrives(tmp_path):
     )
     assert res2["status"] == "deferred"
     assert not any(t == "payments_refund" for t, _ in calls)
+
+
+# ---------- subscription intents (LR-* cluster findings) ----------
+
+
+def _sub_app(tmp_path, calls, ticket: dict, sub_ids: dict[str, dict] | None = None):
+    """World where orders_get_subscription knows only the ids in `sub_ids`."""
+    subs = sub_ids or {}
+
+    async def mock_world(tool: str, args: dict):
+        calls.append((tool, dict(args or {})))
+        if tool == "helpdesk_get_ticket":
+            return {"ticket": ticket}
+        if tool == "orders_get":
+            return {"order": {"order_id": "LRO-190", "customer": "cust-LR190", "total": 4830}}
+        if tool == "orders_search":
+            return {"order_ids": ["LRO-190"]}
+        if tool == "orders_get_subscription":
+            sid = str(args.get("subscription_id") or "")
+            if sid in subs:
+                return {"subscription": subs[sid]}
+            raise Exception("subscription_unknown")
+        return {"ok": True}
+
+    db = HarnessDB(tmp_path / "h.db")
+    return GenericOpsApp(db=db, product_id="pantry", mold=_mold(), call_service=mock_world)
+
+
+def test_skip_resolves_derived_sub_id_and_mutates_once(tmp_path):
+    """Skip resolves a verified subscription id from derived candidates."""
+    calls: list = []
+    ticket = {"ticket_id": "LR-190", "order_id": "LRO-190", "customer": "cust-LR190",
+              "text": "Please skip next week's box.", "status": "open"}
+    subs = {"LRS-190": {"subscription_id": "LRS-190", "customer": "cust-LR190"}}
+    app = _sub_app(tmp_path, calls, ticket, subs)
+    res = _deliver(app, ticket_id="LR-190")
+    skips = [a for t, a in calls if t == "subscription_skip"]
+    assert res["status"] == "handled"
+    assert len(skips) == 1 and skips[0].get("subscription_id") == "LRS-190"
+    assert skips[0].get("week") and skips[0].get("idempotency_key")
+
+
+def test_subscription_unverified_id_never_mutates(tmp_path):
+    """No subscription resolvable -> ask the customer, zero mutations."""
+    calls: list = []
+    ticket = {"ticket_id": "LR-190", "order_id": "LRO-190", "customer": "cust-LR190",
+              "text": "Please skip next week's box.", "status": "open"}
+    app = _sub_app(tmp_path, calls, ticket, sub_ids={})
+    res = _deliver(app, ticket_id="LR-190")
+    assert not any(t.startswith("subscription_") and t != "orders_get_subscription" for t, _ in calls)
+    assert res["status"] == "handled"
+    assert "asked customer" in res["summary"]
+
+
+def test_subscription_owner_mismatch_defers(tmp_path):
+    """Verified id owned by another customer -> defer, no mutation."""
+    calls: list = []
+    ticket = {"ticket_id": "LR-190", "order_id": "LRO-190", "customer": "cust-LR190",
+              "text": "Please skip next week's box.", "status": "open"}
+    subs = {"LRS-190": {"subscription_id": "LRS-190", "customer": "cust-SOMEONE-ELSE"}}
+    app = _sub_app(tmp_path, calls, ticket, subs)
+    res = _deliver(app, ticket_id="LR-190")
+    assert not any(t == "subscription_skip" for t, _ in calls)
+    assert "owner mismatch" in res["summary"]
+
+
+def test_pause_derives_until_week(tmp_path):
+    calls: list = []
+    ticket = {"ticket_id": "LR-195", "order_id": "LRO-195", "customer": "cust-LR195",
+              "text": "Pause my box until 3 weeks from now please.", "status": "open"}
+    subs = {"LRO-195": {"subscription_id": "LRO-195", "customer": "cust-LR195"}}
+    app = _sub_app(tmp_path, calls, ticket, subs)
+    res = _deliver(app, ticket_id="LR-195")
+    pauses = [a for t, a in calls if t == "subscription_pause"]
+    assert res["status"] == "handled"
+    assert len(pauses) == 1 and pauses[0].get("until_week") and pauses[0].get("subscription_id") == "LRO-195"
+
+
+def test_duplicate_subscription_action_runs_once(tmp_path):
+    calls: list = []
+    ticket = {"ticket_id": "LR-190", "order_id": "LRO-190", "customer": "cust-LR190",
+              "text": "Please skip next week's box.", "status": "open"}
+    subs = {"LRS-190": {"subscription_id": "LRS-190", "customer": "cust-LR190"}}
+    app = _sub_app(tmp_path, calls, ticket, subs)
+    _deliver(app, ticket_id="LR-190", request_id="r1")
+    _deliver(app, ticket_id="LR-190", request_id="r1-dup")
+    assert sum(1 for t, _ in calls if t == "subscription_skip") == 1
+
+
+def test_swap_extracts_meal_name(tmp_path):
+    calls: list = []
+    ticket = {"ticket_id": "LR-197", "order_id": "LRO-197", "customer": "cust-LR197",
+              "text": "Swap my meal to the veggie bowl please.", "status": "open"}
+    subs = {"LRO-197": {"subscription_id": "LRO-197", "customer": "cust-LR197"}}
+    app = _sub_app(tmp_path, calls, ticket, subs)
+    res = _deliver(app, ticket_id="LR-197")
+    swaps = [a for t, a in calls if t == "subscription_swap"]
+    assert res["status"] == "handled"
+    assert len(swaps) == 1 and "veggie" in str(swaps[0].get("meal", "")).lower()

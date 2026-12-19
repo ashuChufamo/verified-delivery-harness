@@ -502,9 +502,22 @@ class GenericOpsApp:
     # ---------- subscription / order changes ----------
 
     async def _resolve_subscription_id(self, payload: dict[str, Any], ticket: dict[str, Any], order_id: str | None, customer: str | None) -> str | None:
+        """Resolve the customer's subscription id.
+
+        Only ids confirmed by the world's read-only subscription lookup are
+        returned — unverified candidates are never used for mutations.
+        """
+        sgtool = self._sub_get_tool()
         sid = first_present(payload, "subscription_id", "sub_id", default=None) or _deep_find_str(ticket, ("subscription",))
-        if sid:
-            return str(sid)
+        if sid and sgtool:
+            try:
+                raw = unwrap_data_envelope(await self._call(sgtool, {"subscription_id": str(sid)}), tool=sgtool)
+                if isinstance(raw, dict) and raw:
+                    return str(sid)
+            except Exception:
+                pass  # unverified — keep searching rather than mutating a guess
+        elif sid and not sgtool:
+            return None  # explicit id but no way to verify it
         otool = self._order_get_tool()
         if otool and order_id:
             try:
@@ -710,6 +723,13 @@ class GenericOpsApp:
                     sub = raw.get("subscription") if isinstance(raw.get("subscription"), dict) else raw
             except Exception:
                 sub = {}
+            # Ownership check: never mutate a subscription that isn't the
+            # ticket customer's own.
+            sub_cust = str(first_present(sub, "customer", "customer_id", "account", "owner", default="") or "")
+            tick_cust = str(customer or (ticket.get("customer") if isinstance(ticket, dict) else "") or "")
+            if sub_cust and tick_cust and sub_cust != tick_cust:
+                await self._close(ticket_id, "pending", "Could you confirm the subscription reference linked to your account?", request_id, "ownmismatch")
+                return {"status": "handled", "summary": f"{intent} deferred: subscription owner mismatch ({sub_cust} vs {tick_cust})"}
 
         allowed = await self._cutoff_allows(sub, virtual_now) if intent != "cancel" else True
         if allowed is False:
