@@ -269,6 +269,7 @@ class DiscoveryEngine:
                 ("finance", "evidence_rules", "What evidence (photo, receipt, item return) is required before refunds, credits or replacements are issued, and for which issue types?"),
                 ("ops", "scheduled_jobs", "Are there recurring scheduled jobs or reports the system must produce (packing reports, weekly summaries), and what cutoff decides which items are included?"),
                 ("support", "account_types", "Are there special customer/account types (office, business, VIP) whose complaints are resolved differently, e.g., credit instead of refund?"),
+                ("ops", "subscription_ids", "When a customer asks to skip, pause, swap or cancel a subscription/recurring order, what identifier does the staff use (subscription id format, where it appears on orders, tickets, or the account page)?"),
             ]
             asked_topics = {t.question_id for t in transcript}
             for bucket, probe_id, q in coverage_probes:
@@ -704,7 +705,7 @@ class DiscoveryEngine:
                 params["approval_limit_confirmed"] = True
                 explicit_defaults = [d for d in explicit_defaults if d.get("field") != "approval_limit_cents"]
             an_chan = analysis.get("approval_channel")
-            if isinstance(an_chan, str) and an_chan.strip().startswith("#"):
+            if isinstance(an_chan, str) and an_chan.strip():
                 params["approval_channel"] = an_chan.strip()
             an_facts = analysis.get("policy_facts")
             merged_facts = dict(prior_facts)
@@ -731,7 +732,7 @@ class DiscoveryEngine:
         pf = params["policy_facts"]
         if qa_blob:
             if "store credit" in qa_blob or "credit note" in qa_blob:
-                pf.setdefault("spoiled_photo_outcome", "credit")
+                pf["spoiled_photo_outcome"] = "credit"
             if re.search(r"refunded? to (the |their |your )?card|refund.*to (the )?card", qa_blob):
                 pf.setdefault("missing_item_outcome", "refund")
             if re.search(r"only with a photo|photo (of|is) required|with a photo|attach(ed)? a photo", qa_blob):

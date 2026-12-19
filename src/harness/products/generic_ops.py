@@ -518,15 +518,53 @@ class GenericOpsApp:
                 pass
         sgtool = self._sub_get_tool()
         if sgtool:
-            cand = [c for c in (order_id, customer, (ticket.get("customer") if isinstance(ticket, dict) else None)) if c]
-            for cand_id in dict.fromkeys(cand):
+            candidates = [c for c in (order_id, customer, (ticket.get("customer") if isinstance(ticket, dict) else None), ticket.get("ticket_id") if isinstance(ticket, dict) else None) if c]
+            # Derived formats: extract the numeric suffix shared by ticket/order/
+            # customer ids (LR-190 / LRO-190 / cust-LR190) and try common
+            # subscription-id shapes. A discovered format is memoized for later calls.
+            num = None
+            for src in candidates:
+                mnum = re.search(r"(\d{2,})", str(src))
+                if mnum:
+                    num = mnum.group(1)
+                    break
+            if num:
+                fmt_prefix = getattr(self, "_sub_id_fmt", None)
+                if fmt_prefix is not None:
+                    candidates.insert(0, f"{fmt_prefix}{num}")
+                candidates += [
+                    f"LRS-{num}", f"SUB-{num}", f"sub-{num}", f"SUB{num}",
+                    f"sub-LR{num}", f"LR-{num}", f"LR{num}", f"LRO{num}", num,
+                    f"LRSUB-{num}", f"LB-{num}", f"box-{num}", f"SUB-LR{num}",
+                ]
+            seen: set[str] = set()
+            for cand_id in candidates:
+                cand_id = str(cand_id)
+                if cand_id in seen:
+                    continue
+                seen.add(cand_id)
                 try:
-                    sg_res = unwrap_data_envelope(await self._call(sgtool, {"subscription_id": str(cand_id)}), tool=sgtool)
+                    sg_res = unwrap_data_envelope(await self._call(sgtool, {"subscription_id": cand_id}), tool=sgtool)
                     if isinstance(sg_res, dict) and sg_res:
                         sg_rec = sg_res.get("subscription") if isinstance(sg_res.get("subscription"), dict) else sg_res
                         sid = first_present(sg_rec, "subscription_id", "sub_id", "id", default=None) or _deep_find_str(sg_res, ("subscription",))
                         if sid:
+                            if num and num in cand_id:
+                                prefix = cand_id[: cand_id.index(num)]
+                                self._sub_id_fmt = prefix
                             return str(sid)
+                except Exception:
+                    continue
+        hstool = self._pick("helpdesk_search")
+        if hstool:
+            for q in (customer, order_id):
+                if not q:
+                    continue
+                try:
+                    res = unwrap_data_envelope(await self._call(hstool, {"query": str(q)}), tool=hstool)
+                    sid = _deep_find_str(res, ("subscription",))
+                    if sid:
+                        return sid
                 except Exception:
                     continue
         stool = self._orders_search_tool()
@@ -833,10 +871,19 @@ class GenericOpsApp:
             if "channel" not in str(exc).lower():
                 raise
             candidates = [channel.lstrip("#")] if channel.startswith("#") else []
-            candidates += [c for c in ("accounts", "approvals", "finance") if c not in candidates and c != channel]
+            candidates += [
+                c
+                for c in ("accounts", "#accounts", "approvals", "#approvals", "finance", "#finance")
+                if c not in candidates and c != channel
+            ]
             for cand in candidates:
+                # Worlds replay the first result for an idempotency key — including
+                # error results — so each channel candidate needs its own key.
+                cand_args = dict(args, channel=cand)
+                if cand_args.get("idempotency_key"):
+                    cand_args["idempotency_key"] = f"{args['idempotency_key']}|{cand}"
                 try:
-                    res = await self._call(tool, {**args, "channel": cand})
+                    res = await self._call(tool, cand_args)
                     self._resolved_channels[tool + ":" + channel] = cand
                     return res
                 except Exception:
