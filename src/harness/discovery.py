@@ -240,6 +240,46 @@ class DiscoveryEngine:
                     if isinstance(sq, str) and sq.strip():
                         await ask_once(pid, role, 1, f"suggested_{idx+1}", sq.strip())
 
+        # Round 1B: Persona hint-chasing — unseen-domain personas often answer with
+        # pointers ("ask me about the kitchen, cutoffs or what goes in a box").
+        # Turn each pointer into a targeted follow-up so hidden requirements
+        # actually get disclosed instead of staying behind the hint.
+        if not change_text and gateway_synthesize_fn is not None and people:
+            seen_norms = {(" ".join(t.question.lower().split()), t.person_id) for t in transcript}
+            hint_probes = 0
+            for t in list(transcript):
+                if hint_probes >= 6 or len(transcript) >= self.MAX_QUESTIONS_PER_ORDER - 4:
+                    break
+                m = re.search(r"ask me about ([^.\n]+)", (t.answer or "").lower())
+                if not m:
+                    continue
+                topics = [x.strip() for x in re.split(r",| or | and ", m.group(1)) if x.strip()]
+                for topic in topics[:3]:
+                    if hint_probes >= 6 or len(transcript) >= self.MAX_QUESTIONS_PER_ORDER - 4:
+                        break
+                    q = f"Tell me the exact rules for {topic}: any deadlines/cutoffs, monetary limits, evidence requirements, approval channels, account-type exceptions, or scheduled jobs involved?"
+                    if ((" ".join(q.lower().split()), t.person_id) in seen_norms):
+                        continue
+                    await ask_once(t.person_id, t.role, 2, f"hint_{topic[:24]}", q)
+                    hint_probes += 1
+            # Coverage probes: hidden requirements commonly live behind these axes.
+            coverage_probes = [
+                ("finance", "claim_window", "Is there a time window after delivery within which customers must report issues (e.g., 7 days)? What happens to late reports?"),
+                ("finance", "approval_rules", "Which actions need manager or accounts approval, over what amount, and on which channel/queue should approval be requested?"),
+                ("finance", "evidence_rules", "What evidence (photo, receipt, item return) is required before refunds, credits or replacements are issued, and for which issue types?"),
+                ("ops", "scheduled_jobs", "Are there recurring scheduled jobs or reports the system must produce (packing reports, weekly summaries), and what cutoff decides which items are included?"),
+                ("support", "account_types", "Are there special customer/account types (office, business, VIP) whose complaints are resolved differently, e.g., credit instead of refund?"),
+            ]
+            asked_topics = {t.question_id for t in transcript}
+            for bucket, probe_id, q in coverage_probes:
+                if len(transcript) >= self.MAX_QUESTIONS_PER_ORDER - 2:
+                    break
+                probe_key = f"cover_{probe_id}"
+                if probe_key in asked_topics:
+                    continue
+                target = self._find_person_by_bucket(people, bucket) or people[0]
+                await ask_once(target["person_id"], target["role"], 2, probe_key, q)
+
         # Round 2: Conflict & Missing-Requirement Detection
         conflicts_resolved: list[dict[str, Any]] = []
         all_answers_text = "\n".join(t.answer for t in transcript)

@@ -412,12 +412,17 @@ class GenericOpsApp:
         ticket: dict[str, Any] = {}
         ttool = self._ticket_get_tool()
         if ttool and ticket_id:
-            try:
-                raw = unwrap_data_envelope(await self._call(ttool, {"ticket_id": ticket_id}), tool=ttool)
-                if isinstance(raw, dict):
-                    ticket = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
-            except Exception:
-                ticket = {}
+            for _attempt in range(2):
+                try:
+                    raw = unwrap_data_envelope(await self._call(ttool, {"ticket_id": ticket_id}), tool=ttool)
+                    if isinstance(raw, dict):
+                        candidate = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
+                        if candidate:
+                            ticket = candidate
+                            break
+                except Exception:
+                    if _attempt:
+                        ticket = {}
         if not order_id:
             order_id = str(first_present(ticket, "order_id", default="") or "") or None
         if not customer:
@@ -465,10 +470,18 @@ class GenericOpsApp:
             for name, _ in _INTENT_PATTERNS:
                 if name.split("_")[0] in hinted or name in hinted:
                     return name
-        for name, pats in _INTENT_PATTERNS:
-            if any(re.search(p, text_l) for p in pats):
-                return name
-        return "other"
+        matched = [name for name, pats in _INTENT_PATTERNS if any(re.search(p, text_l) for p in pats)]
+        if not matched:
+            return "other"
+        # An explicit money request outranks subscription verbs: "swap my meal" is
+        # a swap, but "meal had nuts, refund it" is a money claim even though
+        # 'allerg' also matches the swap pattern.
+        if self._money_asked(text_l):
+            for name in matched:
+                if name in _MONEY_INTENTS:
+                    return name
+            return "refund"
+        return matched[0]
 
     @staticmethod
     def _money_asked(text_l: str) -> bool:
@@ -711,7 +724,7 @@ class GenericOpsApp:
         the caller defers rather than guessing. Never returns the order total
         for a partial claim.
         """
-        items = order.get("items") or order.get("line_items") or []
+        items = order.get("items") or order.get("line_items") or order.get("lines") or []
         if not isinstance(items, list):
             return 0
 
@@ -719,7 +732,19 @@ class GenericOpsApp:
             if not isinstance(it, dict):
                 return 0
             try:
-                return int(first_present(it, "price_cents", "unit_price_cents", "amount_cents", "cents", "price", default=0) or 0)
+                unit = first_present(it, "price_cents", "unit_price_cents", "amount_cents", "cents", default=None)
+                if unit is not None:
+                    per = int(unit)
+                else:
+                    raw = first_present(it, "price", "unit_price", "amount", "cost", default=0)
+                    if isinstance(raw, str) and "." in raw:
+                        per = int(round(float(raw) * 100))
+                    elif isinstance(raw, float):
+                        per = int(round(raw * 100))
+                    else:
+                        per = int(raw or 0)
+                qty = int(first_present(it, "qty", "quantity", "count", default=1) or 1)
+                return per * max(1, qty)
             except Exception:
                 return 0
 
@@ -745,14 +770,24 @@ class GenericOpsApp:
                 i
                 for i in items
                 if isinstance(i, dict)
-                and str(i.get("name") or i.get("title") or "").lower()
-                and str(i.get("name") or i.get("title") or "").lower() in text_l
+                and self._item_named_in_text(i, text_l)
             ]
         if matched:
             return sum(_price(i) for i in matched)
         if len(items) == 1:
             return _price(items[0])
         return 0
+
+    @staticmethod
+    def _item_named_in_text(item: dict[str, Any], text_l: str) -> bool:
+        name = str(first_present(item, "name", "title", "item", "sku", "product", default="") or "").lower().strip()
+        if not name:
+            return False
+        if name in text_l:
+            return True
+        # Token overlap: "caesar salad" item vs "the salad was spoiled" text.
+        tokens = {t for t in re.split(r"[^a-z0-9]+", name) if len(t) >= 4}
+        return bool(tokens) and tokens <= set(re.split(r"[^a-z0-9]+", text_l))
 
     async def _call_channel_tool(self, tool: str, args: dict[str, Any]) -> Any:
         """Call a channel-targeting tool, retrying with normalized channel names.
