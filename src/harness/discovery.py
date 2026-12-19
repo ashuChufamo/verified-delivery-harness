@@ -151,16 +151,23 @@ class DiscoveryEngine:
 
         asked_normalized: set[str] = set()
         transcript: list[QAProvenance] = []
+        consecutive_ask_errors = 0
 
         async def ask_once(
             person_id: str, role: str, round_num: int, topic: str, question: str
         ) -> QAProvenance | None:
+            nonlocal consecutive_ask_errors
             norm = " ".join(question.lower().split())
-            if norm in asked_normalized or len(transcript) >= self.MAX_QUESTIONS_PER_ORDER:
+            if norm in asked_normalized or len(transcript) >= self.MAX_QUESTIONS_PER_ORDER or consecutive_ask_errors >= 3:
                 return None
             asked_normalized.add(norm)
-            ans_raw = await ask_fn(person_id, question)
-            ans_str = _extract_answer_text(ans_raw)
+            try:
+                ans_raw = await ask_fn(person_id, question)
+                consecutive_ask_errors = 0
+                ans_str = _extract_answer_text(ans_raw)
+            except Exception as exc:
+                consecutive_ask_errors += 1
+                ans_str = f"[ask unavailable: {exc}]"
             qid = f"Q{len(transcript) + 1}"
             rec = QAProvenance(
                 question_id=qid,

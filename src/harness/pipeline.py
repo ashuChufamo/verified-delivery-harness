@@ -531,9 +531,7 @@ class OrderPipeline:
             )
             self._append_releases_md(release_obj, run_id)
 
-            world_reachable = bool(
-                brief.get("mode") not in {"offline", "synthetic_fallback"}
-            )
+            world_reachable = bool(brief.get("mode") != "offline")
             if world_client is not None and world_reachable:
                 if kind == "change":
                     try:
@@ -718,6 +716,7 @@ class OrderPipeline:
                 policy_version=version,
                 change_text=order["request_text"] if order["kind"] == "change" else None,
                 prior_mold=prior_mold,
+                gateway_synthesize_fn=_gateway_synthesize,
             )
             return brief, len(transcript), mold
 
