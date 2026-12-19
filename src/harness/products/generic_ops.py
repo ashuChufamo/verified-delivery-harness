@@ -109,6 +109,7 @@ class GenericOpsApp:
         self.approval_limit_cents = int(perms.get("approval_limit_cents") or 25000)
         self.approval_channel = str(perms.get("approval_channel") or "#approvals")
         self.intent_limits = dict(self.facts_cfg.get("intent_approval_limits") or {})
+        self._resolved_channels: dict[str, str] = {}
         self.photo_issue_types = {str(x).lower() for x in (self.facts_cfg.get("photo_required_issue_types") or ["spoiled", "damaged"])}
         # Photo evidence is only enforced when the discovered rules themselves demand it.
         rules_blob = json.dumps(self.mold.get("rules") or []).lower()
@@ -733,6 +734,35 @@ class GenericOpsApp:
             return _price(items[0])
         return 0
 
+    async def _call_channel_tool(self, tool: str, args: dict[str, Any]) -> Any:
+        """Call a channel-targeting tool, retrying with normalized channel names.
+
+        Worlds vary on channel naming ('#accounts' vs 'accounts'). On a
+        channel_unknown rejection, strip the '#' prefix and retry once; the
+        resolved spelling is memoized for subsequent calls.
+        """
+        channel = str(args.get("channel") or "")
+        resolved = self._resolved_channels.get(tool + ":" + channel)
+        if resolved is not None:
+            return await self._call(tool, {**args, "channel": resolved})
+        try:
+            res = await self._call(tool, args)
+            self._resolved_channels[tool + ":" + channel] = channel
+            return res
+        except Exception as exc:
+            if "channel" not in str(exc).lower():
+                raise
+            candidates = [channel.lstrip("#")] if channel.startswith("#") else []
+            candidates += [c for c in ("accounts", "approvals", "finance") if c not in candidates and c != channel]
+            for cand in candidates:
+                try:
+                    res = await self._call(tool, {**args, "channel": cand})
+                    self._resolved_channels[tool + ":" + channel] = cand
+                    return res
+                except Exception:
+                    continue
+            raise
+
     async def _handle_money_intent(
         self,
         intent: str,
@@ -853,7 +883,7 @@ class GenericOpsApp:
                 app_key = f"approval_req:{self.product_id}:{ticket_id or order_id}:{amt_c}"
                 if not self._claim(app_key, "request_approval", request_id, {"amt": amt_c}):
                     return {"status": "deferred", "summary": f"Approval already pending for {ticket_id or order_id}"}
-                req_res = await self._call(
+                req_res = await self._call_channel_tool(
                     atool,
                     self._filter_args(
                         atool,
@@ -931,7 +961,10 @@ class GenericOpsApp:
             if "idempotency_key" in props:
                 n_args["idempotency_key"] = nkey
             try:
-                await self._call(ntool, self._filter_args(ntool, n_args))
+                if "channel" in n_args:
+                    await self._call_channel_tool(ntool, self._filter_args(ntool, n_args))
+                else:
+                    await self._call(ntool, self._filter_args(ntool, n_args))
             except Exception:
                 continue
             self._claim(nkey, ntool, request_id, {"ok": True})

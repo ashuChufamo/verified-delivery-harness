@@ -230,7 +230,7 @@ class WorldClient:
                         tool_name=label,
                         retry_count=attempt - 1,
                     )
-                if resp.status_code in {429, 502, 503, 504}:
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
                     raise WorldClientError(
                         f"Transient HTTP {resp.status_code} from {label}",
                         tool_name=label,

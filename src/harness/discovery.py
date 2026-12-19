@@ -685,6 +685,18 @@ class DiscoveryEngine:
         if "policy_facts" not in params:
             params["policy_facts"] = {}
 
+        # Deterministic transcript scan: fill payout-method/evidence/channel facts
+        # the LLM under-reports even when stakeholders state them plainly.
+        qa_blob = " ".join(str(t.answer or "") for t in transcript).lower()
+        pf = params["policy_facts"]
+        if qa_blob:
+            if "store credit" in qa_blob or "credit note" in qa_blob:
+                pf.setdefault("spoiled_photo_outcome", "credit")
+            if re.search(r"refunded? to (the |their |your )?card|refund.*to (the )?card", qa_blob):
+                pf.setdefault("missing_item_outcome", "refund")
+            if re.search(r"only with a photo|photo (of|is) required|with a photo|attach(ed)? a photo", qa_blob):
+                pf.setdefault("photo_required_issue_types", ["spoiled", "damaged"])
+
         # If brief or live LLM supplied structured rules, compile them; otherwise parse prose dynamically!
         brief_rules = llm_rules or brief.get("rules") or []
         rules: list[MoldRule] = []
