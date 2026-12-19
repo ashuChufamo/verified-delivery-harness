@@ -14,6 +14,7 @@ imports schema_compat/runtime_lib siblings (no harness.* imports).
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
@@ -109,6 +110,18 @@ class GenericOpsApp:
         self.approval_channel = str(perms.get("approval_channel") or "#approvals")
         self.intent_limits = dict(self.facts_cfg.get("intent_approval_limits") or {})
         self.photo_issue_types = {str(x).lower() for x in (self.facts_cfg.get("photo_required_issue_types") or ["spoiled", "damaged"])}
+        # Photo evidence is only enforced when the discovered rules themselves demand it.
+        rules_blob = json.dumps(self.mold.get("rules") or []).lower()
+        if "photo" not in rules_blob:
+            self.photo_issue_types = set()
+        # Post-payout notification tools discovered from mold rule service_calls
+        # (e.g. teamchat_post logging every refund to the approval channel).
+        self._notify_specs: list[dict[str, Any]] = []
+        for _r in self.mold.get("rules") or []:
+            for _cs in ((_r.get("action") or {}).get("service_calls") or []):
+                tn = str(_cs.get("tool") or "")
+                if tn and any(k in tn for k in ("post", "notify", "log", "channel")) and _cs not in self._notify_specs:
+                    self._notify_specs.append({"tool": tn, "args": dict(_cs.get("args") or {})})
         self.min_notice_hours = self.facts_cfg.get("min_notice_hours")
         try:
             self.min_notice_hours = float(self.min_notice_hours) if self.min_notice_hours is not None else None
@@ -223,6 +236,8 @@ class GenericOpsApp:
         tool = self._reply_tool()
         if not tool or not ticket_id:
             return
+        if self._get_op(f"reply:{self.product_id}:{ticket_id}:{tag}") is not None:
+            return
         try:
             await self._call(
                 tool,
@@ -231,6 +246,7 @@ class GenericOpsApp:
                     {"ticket_id": ticket_id, "text": text, "idempotency_key": f"reply:{self.product_id}:{ticket_id}:{tag}"},
                 ),
             )
+            self._claim(f"reply:{self.product_id}:{ticket_id}:{tag}", "reply", request_id, {"ok": True})
         except Exception:
             pass
 
@@ -331,6 +347,20 @@ class GenericOpsApp:
         if not approved:
             await self._close(ticket_id, "pending", "Your request was reviewed and not approved; it has been escalated for a manual review.", request_id, f"rej:{aid}")
             return {"status": "handled", "summary": f"Approval {aid} rejected; customer notified, zero side effects"}
+        if pending.get("needs_photo") and not pending.get("has_photo"):
+            ev_ticket: dict[str, Any] = {}
+            ttool = self._ticket_get_tool()
+            if ttool and ticket_id:
+                try:
+                    raw = unwrap_data_envelope(await self._call(ttool, {"ticket_id": ticket_id}), tool=ttool)
+                    if isinstance(raw, dict):
+                        ev_ticket = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
+                except Exception:
+                    ev_ticket = {}
+            ev_text = str(first_present(ev_ticket, "text", "message", "body", default="") or "").lower()
+            if not self._has_photo_evidence(payload, ev_ticket, ev_text):
+                await self._close(ticket_id, "pending", "Your refund was approved — please attach a photo of the item so we can complete it.", request_id, f"needphoto:{aid}")
+                return {"status": "deferred", "summary": f"Approval {aid} held: mandatory photo evidence still missing"}
         if pending.get("action"):
             await self._exec_rule_calls(
                 request_id=request_id,
@@ -651,6 +681,58 @@ class GenericOpsApp:
             return True
         return bool(re.search(r"photo\s*(attached|included|enclosed|here|uploaded)|attached\s+(a\s+)?photo|with\s+(a\s+)?photo", text_l))
 
+    def _order_claim_amount(self, order: dict[str, Any], intent: str, text_l: str, whole_order: bool) -> int:
+        """Derive the claimed amount from itemized order records.
+
+        Item-level claims sum the prices of lines matching the complaint class
+        (or named in the ticket); whole-order claims use all lines. A lone-line
+        order yields that line's price. Ambiguous multi-line claims return 0 so
+        the caller defers rather than guessing. Never returns the order total
+        for a partial claim.
+        """
+        items = order.get("items") or order.get("line_items") or []
+        if not isinstance(items, list):
+            return 0
+
+        def _price(it: Any) -> int:
+            if not isinstance(it, dict):
+                return 0
+            try:
+                return int(first_present(it, "price_cents", "unit_price_cents", "amount_cents", "cents", "price", default=0) or 0)
+            except Exception:
+                return 0
+
+        if whole_order:
+            if items:
+                return sum(_price(i) for i in items)
+            return 0
+        classes = {
+            "spoiled_item": {"spoiled", "damaged", "broken", "rotten", "expired", "mouldy", "moldy"},
+            "missing_item": {"missing", "absent", "short", "shortage", "undelivered"},
+        }
+        wanted = classes.get(intent)
+        if not wanted:
+            if re.search(r"spoiled|damaged|broken|rotten|mouldy|moldy", text_l):
+                wanted = classes["spoiled_item"]
+            elif re.search(r"missing|absent|short", text_l):
+                wanted = classes["missing_item"]
+        matched: list[Any] = []
+        if wanted:
+            matched = [i for i in items if str((i or {}).get("status") or "").lower() in wanted]
+        if not matched:
+            matched = [
+                i
+                for i in items
+                if isinstance(i, dict)
+                and str(i.get("name") or i.get("title") or "").lower()
+                and str(i.get("name") or i.get("title") or "").lower() in text_l
+            ]
+        if matched:
+            return sum(_price(i) for i in matched)
+        if len(items) == 1:
+            return _price(items[0])
+        return 0
+
     async def _handle_money_intent(
         self,
         intent: str,
@@ -678,13 +760,13 @@ class GenericOpsApp:
             await self._close(ticket_id, "pending", "Could you share the order or box reference so we can help?", request_id, "needoid")
             return {"status": "handled", "summary": "Missing order reference; asked customer"}
 
-        # Evidence requirement (e.g. spoiled/damaged claims need a photo before payout).
+        # Evidence requirement is evaluated AFTER amount resolution and the approval
+        # branch: over-limit claims may request approval before evidence arrives, but
+        # the approval-decided path re-verifies evidence before paying out.
         needs_photo = any(k in intent for k in self.photo_issue_types) or any(
             re.search(p, text_l) for k in self.photo_issue_types for p in (rf"\b{k}\b",)
         )
-        if needs_photo and not self._has_photo_evidence(payload, ticket, text_l):
-            await self._close(ticket_id, "pending", "Sorry to hear that — could you attach a photo so we can process this right away?", request_id, "needphoto")
-            return {"status": "handled", "summary": "Evidence required; requested photo before payout"}
+        has_photo = self._has_photo_evidence(payload, ticket, text_l)
 
         # Order lookup for final_sale / delivery date / window checks.
         order: dict[str, Any] = {}
@@ -725,13 +807,24 @@ class GenericOpsApp:
                     refunded = int(pd.get("refunded") or pd.get("refunded_amount") or 0)
                     credited = int(pd.get("credited") or pd.get("credited_amount") or 0)
                     rem = first_present(pd, "remaining", "remaining_amount", "balance", default=None)
-                    remaining = int(rem) if rem is not None else max(0, paid - refunded - credited)
+                    if rem is not None:
+                        remaining = int(rem)
+                    elif paid or refunded or credited:
+                        remaining = max(0, paid - refunded - credited)
+                    else:
+                        remaining = None  # empty record = unknown balance, not zero
             except Exception:
                 remaining = None
 
-        amt_c = int(extract_amount_cents(payload, ticket, pay_data) or 0)
-        if amt_c <= 0 and order.get("total"):
-            amt_c = int(order.get("total") or 0)
+        whole_order = bool(re.search(r"\b(whole|entire|all of|everything|every item|full box|whole box|entire box)\b", text_l))
+        # Amount precedence: explicit claim amount > affected order lines >
+        # (whole-order claims only) remaining balance / order total. pay_data is
+        # deliberately NOT mined for a number — a payment record is a cap, not a claim.
+        amt_c = int(extract_amount_cents(payload, ticket) or 0)
+        if amt_c <= 0:
+            amt_c = self._order_claim_amount(order, intent, text_l, whole_order)
+        if amt_c <= 0 and whole_order:
+            amt_c = int(remaining or first_present(order, "total_cents", "total", "amount_cents", "paid_cents", default=0) or 0)
         if amt_c <= 0:
             await self._close(ticket_id, "pending", "Could you confirm the amount or item affected so we can calculate the refund?", request_id, "needamt")
             return {"status": "handled", "summary": "Amount undetermined; asked customer"}
@@ -784,12 +877,20 @@ class GenericOpsApp:
                         "args": {"order_id": order_id, "amount": amt_c, "reason": f"{intent} payout", "idempotency_key": f"op:{tool}:{order_id}:{ticket_id or aid}"},
                         "ticket_id": ticket_id,
                         "entity_id": order_id,
+                        "needs_photo": needs_photo,
+                        "has_photo": has_photo,
                     },
                 )
                 return {"status": "deferred", "summary": f"Awaiting approval {aid} for {amt_c}c ({self.version})"}
             # No approval channel exists: fail closed on over-limit money.
             await self._close(ticket_id, "pending", "Your request needs a manager's review; we've escalated it.", request_id, "esc")
             return {"status": "handled", "summary": "Over-limit payout escalated (no approval tool)"}
+
+        # Evidence gate — only blocks direct payout; over-limit claims were
+        # already deferred to approval above and re-verify evidence on decision.
+        if needs_photo and not has_photo:
+            await self._close(ticket_id, "pending", "Sorry to hear that — could you attach a photo so we can process this right away?", request_id, "needphoto")
+            return {"status": "handled", "summary": "Evidence required; requested photo before payout"}
 
         op_key = f"op:{tool}:{order_id}:{ticket_id or request_id}"
         args = self._filter_args(tool, {"order_id": order_id, "amount": amt_c, "reason": f"{intent} remediation", "idempotency_key": op_key})
@@ -799,8 +900,41 @@ class GenericOpsApp:
             await self._call(tool, args)
         except Exception as exc:
             return {"status": "failed", "summary": f"{tool} failed: {exc}"}
+        await self._post_payout_notifications(order_id, amt_c, intent, request_id)
         await self._close(ticket_id, "solved", "Sorry about that — we've issued your refund/credit to the original payment method.", request_id, "paid")
         return {"status": "handled", "summary": f"{method} {amt_c}c issued on {order_id} ({self.version})"}
+
+    async def _post_payout_notifications(self, order_id: str | None, amt_c: int, intent: str, request_id: str) -> None:
+        for spec in self._notify_specs:
+            ntool = str(spec.get("tool") or "")
+            if not ntool or not self.schemas.has_tool(ntool):
+                continue
+            nkey = f"op:{ntool}:{order_id}:{self.version}"
+            if self._get_op(nkey) is not None:
+                continue
+            props, _, _ = self.schemas.tool_meta(ntool)
+            n_args: dict[str, Any] = {}
+            raw = dict(spec.get("args") or {})
+            for k in props:
+                v = raw.get(k)
+                kl = k.lower()
+                if v is not None and not (isinstance(v, str) and re.fullmatch(r"[a-z_]+", v)):
+                    n_args[k] = v
+                elif "channel" in kl:
+                    n_args[k] = str(v) if isinstance(v, str) and v.startswith("#") else self.approval_channel
+                elif any(x in kl for x in ("text", "message", "body", "summary", "note")):
+                    n_args[k] = f"{intent} refund {amt_c}c processed for order {order_id}"
+                elif "amount" in kl:
+                    n_args[k] = amt_c
+                elif "order" in kl or "ticket" in kl or "entity" in kl or "subject" in kl:
+                    n_args[k] = order_id
+            if "idempotency_key" in props:
+                n_args["idempotency_key"] = nkey
+            try:
+                await self._call(ntool, self._filter_args(ntool, n_args))
+            except Exception:
+                continue
+            self._claim(nkey, ntool, request_id, {"ok": True})
 
     # ---------- generic mold-rule path (non-ops-desk domains) ----------
 

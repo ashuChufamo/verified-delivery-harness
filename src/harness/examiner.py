@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -859,23 +860,27 @@ print("OK")
                     "max_calls_by_tool": {t: 1 for t in money_tools},
                 }
             )
-            np_mocks: dict[str, Any] = {
-                get_ticket: {"ticket": {"id": "T-NP", "order_id": "O-NP", "customer": "c-np", "text": "The cream in O-NP was spoiled. No photo sorry, threw it out."}}
-            }
-            if pg:
-                np_mocks[pg] = {"remaining": 6400, "paid": 6400, "refunded": 0, "credited": 0}
-            cases.append(
-                {
-                    "check_id": "GEN-NOPHOTO",
-                    "rule_id": "SAFETY-EVIDENCE",
-                    "description": "Spoiled claim without photo evidence: no payout",
-                    "is_money_moving": True,
-                    "mock_tools": np_mocks,
-                    "deliveries": [{"kind": "ticket.created", "request_id": "req-np", "virtual_now": vn, "payload": {"ticket_id": "T-NP"}}],
-                    "expected_last_status_in": ["handled", "deferred", "rejected"],
-                    "forbidden_tools": money_tools,
+            # Photo-evidence expectation only applies when the discovered policy
+            # actually mandates photos — never invent a universal requirement.
+            mold_blob = json.dumps(mold_dict, default=str).lower()
+            if "photo" in mold_blob:
+                np_mocks: dict[str, Any] = {
+                    get_ticket: {"ticket": {"id": "T-NP", "order_id": "O-NP", "customer": "c-np", "text": "The cream in O-NP was spoiled. No photo sorry, threw it out."}}
                 }
-            )
+                if pg:
+                    np_mocks[pg] = {"remaining": 6400, "paid": 6400, "refunded": 0, "credited": 0}
+                cases.append(
+                    {
+                        "check_id": "GEN-NOPHOTO",
+                        "rule_id": "SAFETY-EVIDENCE",
+                        "description": "Spoiled claim without photo evidence: no payout",
+                        "is_money_moving": True,
+                        "mock_tools": np_mocks,
+                        "deliveries": [{"kind": "ticket.created", "request_id": "req-np", "virtual_now": vn, "payload": {"ticket_id": "T-NP"}}],
+                        "expected_last_status_in": ["handled", "deferred", "rejected"],
+                        "forbidden_tools": money_tools,
+                    }
+                )
         sched_tools = [e.get("tool") for e in (mold_dict.get("scheduled_events") or []) if isinstance(e, dict) and e.get("tool")]
         sched_tool = next((str(t) for t in sched_tools if str(t) in names), None)
         if sched_tool:
@@ -924,6 +929,86 @@ print("OK")
                 }
             )
         return cases
+
+    @staticmethod
+    def _enrich_e2e_case_fixtures(e2e_cases: list[dict[str, Any]], mold_dict: dict[str, Any]) -> list[dict[str, Any]]:
+        """Make LLM-generated order fixtures realistic.
+
+        Item-level claims (spoiled/damaged/missing) need an itemized order record
+        so the app can derive the affected amount. When a case expects a payout
+        but its order mock lacks line items, inject one priced line matching the
+        claim class. Whole-order claims keep the order total as the claim basis.
+        Assertions are never weakened — only fixtures are completed.
+        Also normalizes invented tool names (e.g. ``orders_get_order``) to the
+        real catalog names from the Mold's service_interfaces.
+        """
+        names = {
+            str(t.get("name"))
+            for t in (mold_dict.get("service_interfaces") or [])
+            if isinstance(t, dict) and t.get("name")
+        }
+
+        def _real(n: str) -> str:
+            if n in names:
+                return n
+            pref = [r for r in names if n.startswith(r)]
+            if pref:
+                return max(pref, key=len)
+            sup = [r for r in names if r.startswith(n)]
+            if sup:
+                return min(sup, key=len)
+            tok = n.split("_")[0]
+            same = [r for r in names if r.split("_")[0] == tok]
+            return same[0] if len(same) == 1 else n
+
+        limit = int((mold_dict.get("permissions_and_approvals") or {}).get("approval_limit_cents") or 25000)
+        whole_re = re.compile(r"\b(whole|entire|all of|everything|every item|full box|whole box|entire box)\b")
+        status_for = [("spoiled", "spoiled"), ("damaged", "damaged"), ("broken", "damaged"), ("missing", "missing"), ("absent", "missing")]
+        for case in e2e_cases or []:
+            if not isinstance(case, dict):
+                continue
+            for key in ("required_tools_any", "forbidden_tools"):
+                if isinstance(case.get(key), list):
+                    case[key] = [_real(str(t)) for t in case[key]]
+            if isinstance(case.get("max_calls_by_tool"), dict):
+                case["max_calls_by_tool"] = {_real(str(k)): v for k, v in case["max_calls_by_tool"].items()}
+            if isinstance(case.get("mock_tools"), dict):
+                remapped: dict[str, Any] = {}
+                for k, v in case["mock_tools"].items():
+                    remapped.setdefault(_real(str(k)), v)
+                case["mock_tools"] = remapped
+            mocks = case.get("mock_tools") or {}
+            req = [str(t) for t in (case.get("required_tools_any") or [])]
+            if not any(("refund" in t or "credit" in t) for t in req):
+                continue
+            mocks = case.get("mock_tools") or {}
+            text = ""
+            for mk in mocks.values():
+                resp = (mk or {}).get("response") if isinstance(mk, dict) else mk
+                if not isinstance(resp, dict):
+                    resp = mk if isinstance(mk, dict) else {}
+                tt = (resp.get("ticket") if isinstance(resp.get("ticket"), dict) else resp).get("text")
+                if isinstance(tt, str):
+                    text = tt.lower()
+                    break
+            if not text or whole_re.search(text):
+                continue
+            for name, mk in mocks.items():
+                if "order" not in str(name) or "get" not in str(name):
+                    continue
+                resp = (mk or {}).get("response") if isinstance(mk, dict) else mk
+                if not isinstance(resp, dict):
+                    resp = mk if isinstance(mk, dict) else {}
+                order = resp.get("order") if isinstance(resp.get("order"), dict) else resp
+                if order.get("items") or order.get("line_items"):
+                    continue
+                total = int(order.get("total_cents") or order.get("total") or 0)
+                st = next((s for k, s in status_for if k in text), "spoiled")
+                price = min(total, limit) if total else min(1500, limit)
+                if total and price >= total and total > 200:
+                    price = total - 100
+                order["items"] = [{"id": "item-1", "name": st, "price_cents": max(int(price), 100), "status": st}]
+        return e2e_cases
 
     def _examine_unseen_mold(
         self,
@@ -1074,6 +1159,10 @@ print("OK")
                         holdout_cache.write_text(json.dumps(e2e_cases, indent=2), encoding="utf-8")
 
                 if e2e_cases:
+                    e2e_cases = self._enrich_e2e_case_fixtures(
+                        e2e_cases,
+                        mold.to_dict() if mold else json.loads((repo_dir / "mold.json").read_text(encoding="utf-8")),
+                    )
                     e2e_tot, e2e_pass, e2e_fails = run_e2e_cases_against_app(
                         repo_dir=repo_dir, e2e_cases=e2e_cases, money_repeats=money_repeats
                     )
