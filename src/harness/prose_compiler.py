@@ -53,9 +53,10 @@ def compile_rules_from_prose(
     # Discover approval threshold & channel dynamically from prose
     approval_limit_cents: int | None = None
     for pat in (
-        r"approval\s+limit(?:\s+drops|\s+changes|\s+is)?(?:\s+to)?\s*\$(\d+(?:\.\d{1,2})?)",
-        r"(?:above|over|exceeding|>)\s*\$(\d+(?:\.\d{1,2})?)\s*(?:requires?|needs?|waits?\s+for)\s*(?:manager|finance|human|team)?\s*approval",
-        r"requires?\s+approval\s+(?:above|over|when\s+above)\s*\$(\d+(?:\.\d{1,2})?)",
+        r"approval\s+limit(?:\s+drops|\s+changes|\s+is)?(?:\s+to)?\s*[\$€£](\d+(?:\.\d{1,2})?)",
+        r"(?:above|over|exceeding|>)\s*[\$€£](\d+(?:\.\d{1,2})?)[^.\n]{0,50}(?:requires?|needs?|waits?\s+for)\s*[\w'’\- ]{0,30}approval",
+        r"[\$€£](\d+(?:\.\d{1,2})?)[^.\n]{0,50}(?:needs?|requires?|waits?\s+for)\s+[\w'’\- ]{0,30}approval",
+        r"requires?\s+approval\s+(?:above|over|when\s+above)\s*[\$€£](\d+(?:\.\d{1,2})?)",
     ):
         m = re.search(pat, change_text or full_text, re.IGNORECASE)
         if m:

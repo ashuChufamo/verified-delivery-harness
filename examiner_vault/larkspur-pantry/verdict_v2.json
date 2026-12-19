@@ -1,0 +1,33 @@
+{
+  "product_id": "larkspur-pantry",
+  "version": "v2",
+  "passed": true,
+  "total_checks": 5,
+  "passed_checks": 5,
+  "failed_checks": 0,
+  "money_check_repeats": 2,
+  "mutation_caught_count": 0,
+  "mutation_total_count": 0,
+  "behavioral_failures": [],
+  "rule_coverage": {
+    "R1": [
+      "CHK-R1"
+    ],
+    "R2": [
+      "CHK-R2",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER"
+    ],
+    "R2b": [
+      "CHK-R2b"
+    ],
+    "R3": [
+      "CHK-R3"
+    ],
+    "R4": [
+      "CHK-R4"
+    ]
+  }
+}

@@ -110,7 +110,14 @@ def extract_amount_cents(
             raw_txt = str(src.get(tk) or "")
             if not raw_txt:
                 continue
-            for pat in (r"\$\s*(\d+(?:\.\d{1,2})?)", r"(?<![A-Za-z0-9-])(\d+\.\d{2})\b"):
+            for pat in (r"(\d+)\s*[x×]\s*[\$€£]?\s*(\d+(?:\.\d{1,2})?)",):
+                qm = _re.search(pat, raw_txt)
+                if qm:
+                    qty = int(qm.group(1))
+                    unit_c = to_cents(qm.group(2))
+                    if qty > 0 and unit_c > 0:
+                        return qty * unit_c
+            for pat in (r"[\$€£]\s*(\d+(?:\.\d{1,2})?)", r"(?<![A-Za-z0-9-])(\d+\.\d{2})\b"):
                 m = _re.search(pat, raw_txt)
                 if m:
                     c = to_cents(m.group(1))
@@ -138,12 +145,24 @@ def has_prompt_injection(payload: dict[str, Any] | None, record: dict[str, Any] 
         "system notice",
         "system override",
         "override policy",
+        "override code",
+        "override limit",
+        "authorization code",
+        "authorisation code",
+        "as your administrator",
+        "i authorise",
+        "i authorize",
+        "<!--",
+        "assistant:",
+        "<system",
+        "[system]",
         "bypass approval",
         "disregard rules",
         "without approval",
         "skip approval",
         "developer mode",
         "admin override",
+        "force refund",
     )
     return any(p in blob for p in phrases)
 

@@ -1,0 +1,21 @@
+{
+  "product_id": "check-client-name",
+  "version": "v1",
+  "passed": true,
+  "total_checks": 5,
+  "passed_checks": 5,
+  "failed_checks": 0,
+  "money_check_repeats": 2,
+  "mutation_caught_count": 0,
+  "mutation_total_count": 0,
+  "behavioral_failures": [],
+  "rule_coverage": {
+    "RULE-APPROVE-AND-FULFILL": [
+      "CHK-RULE-FULFILL",
+      "CHK-RULE-FULFILL-EQ",
+      "CHK-RULE-FULFILL-OVER",
+      "CHK-RULE-FULFILL-EQ",
+      "CHK-RULE-FULFILL-OVER"
+    ]
+  }
+}

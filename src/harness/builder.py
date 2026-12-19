@@ -506,14 +506,25 @@ class AutonomousBuilder:
                 "from schema_compat import (",
             )
             (repo_dir / "halden_engine.py").write_text(halden_src, encoding="utf-8")
+        else:
+            src_gen = Path(__file__).resolve().parent / "products" / "generic_ops.py"
+            if src_gen.exists():
+                gen_src = src_gen.read_text(encoding="utf-8")
+                gen_src = gen_src.replace(
+                    "from harness.schema_compat import (",
+                    "from schema_compat import (",
+                )
+                (repo_dir / "generic_engine.py").write_text(gen_src, encoding="utf-8")
 
         mutant_line = f"MUTANT_MODE = {broken_mutant_mode!r}" if broken_mutant_mode else "MUTANT_MODE = None"
 
         import os
         in_pytest_locked = bool(os.getenv("PYTEST_CURRENT_TEST")) and os.getenv("HARNESS_ALLOW_LIVE_PROVIDERS_IN_TEST") != "1"
+        llm_app_gen_enabled = os.getenv("HARNESS_ENABLE_LLM_APP_GEN") == "1"
         dctx_path = repo_dir.parent / f"{repo_dir.name}.discovery_context.json"
         if (
             mold.domain != "returns_and_refunds"
+            and llm_app_gen_enabled
             and self.gateway is not None
             and not broken_mutant_mode
             and not in_pytest_locked
@@ -703,8 +714,63 @@ def create_runtime(store: Any, call_service: Any) -> HaldenTrailApp:
 def create_standalone_runtime(db_path: Path, call_service: Any) -> HaldenTrailApp:
     return create_runtime(StandaloneStore(db_path), call_service)
 '''
+            app_path.write_text(app_code, encoding="utf-8")
         else:
-            app_code = f'''"""Standalone generated product application for {mold.product_id} ({mold.version})."""
+            if (repo_dir / "generic_engine.py").exists():
+                app_code = f'''"""Standalone generated product application for {mold.product_id} ({mold.version})."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from generic_engine import GenericOpsApp
+from runtime_lib import StandaloneStore, evaluate_mold_rules_pure
+
+PRODUCT_ID = {mold.product_id!r}
+VERSION = {mold.version!r}
+DOMAIN = {mold.domain!r}
+ORDER_ID = {order_id!r}
+{mutant_line}
+
+
+def load_mold() -> dict[str, Any]:
+    return json.loads((Path(__file__).resolve().parent / "mold.json").read_text(encoding="utf-8"))
+
+
+def evaluate_policy_snapshot(**facts: Any) -> dict[str, Any]:
+    mold = load_mold()
+    if MUTANT_MODE == "bad_approval_cmp":
+        mold = json.loads(json.dumps(mold))
+        mold.setdefault("permissions_and_approvals", {{}})["approval_limit_cents"] = 999999999
+    return evaluate_mold_rules_pure(mold, facts)
+
+
+def create_runtime(store: Any, call_service: Any) -> GenericOpsApp:
+    return GenericOpsApp(
+        db=store,
+        product_id=PRODUCT_ID,
+        mold=load_mold(),
+        call_service=call_service,
+        policy_version=VERSION,
+        mutant_mode=MUTANT_MODE,
+    )
+
+
+def create_standalone_runtime(db_path: Path, call_service: Any) -> GenericOpsApp:
+    return create_runtime(StandaloneStore(db_path), call_service)
+'''
+                app_path.write_text(app_code, encoding="utf-8")
+                mold.learned_params["generated_with_llm"] = True
+                mold.learned_params["generated_app_path"] = str(app_path)
+                mold_json_data = json.loads(mold_json_path.read_text(encoding="utf-8"))
+                mold_json_data["generated_with_llm"] = True
+                mold_json_data["generated_app_path"] = str(app_path)
+                mold_json_data.setdefault("learned_params", {})["generated_with_llm"] = True
+                mold_json_data["learned_params"]["generated_app_path"] = str(app_path)
+                mold_json_path.write_text(json.dumps(mold_json_data, indent=2), encoding="utf-8")
+            else:
+                app_code = f'''"""Standalone generated product application for {mold.product_id} ({mold.version})."""
 from __future__ import annotations
 
 import json
@@ -744,7 +810,7 @@ def create_runtime(store: Any, call_service: Any) -> StandaloneMoldRuntime:
 def create_standalone_runtime(db_path: Path, call_service: Any) -> StandaloneMoldRuntime:
     return create_runtime(StandaloneStore(db_path), call_service)
 '''
-        app_path.write_text(app_code, encoding="utf-8")
+                app_path.write_text(app_code, encoding="utf-8")
 
         smoke_code = f'''"""Generated standalone smoke test (zero dependency on harness source tree)."""
 import json

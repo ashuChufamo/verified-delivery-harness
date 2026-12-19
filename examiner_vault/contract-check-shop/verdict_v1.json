@@ -1,0 +1,29 @@
+{
+  "product_id": "contract-check-shop",
+  "version": "v1",
+  "passed": true,
+  "total_checks": 15,
+  "passed_checks": 15,
+  "failed_checks": 0,
+  "money_check_repeats": 2,
+  "mutation_caught_count": 1,
+  "mutation_total_count": 2,
+  "behavioral_failures": [],
+  "rule_coverage": {
+    "R1": [
+      "CHK-R1",
+      "EX-E2E-1",
+      "EX-E2E-4",
+      "EX-E2E-5"
+    ],
+    "R2": [
+      "CHK-R2",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "EX-E2E-2",
+      "EX-E2E-3"
+    ]
+  }
+}

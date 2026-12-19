@@ -105,6 +105,8 @@ def validate_standalone_python(code: str) -> tuple[bool, str]:
     missing = sorted(required - top_defs)
     if missing:
         return False, f"Missing required top-level definitions: {missing}"
+    if re.search(r"idempotency_key['\"]?\s*[:=]\s*f?['\"][^'\"]*\{(req_id|request_id|req\.request_id)\}", code):
+        return False, "idempotency_key must NOT interpolate req_id/request_id; key by business entity (ticket_id/order_id/subscription_id) so repeats with different request_id deduplicate"
     return True, "ok"
 
 
@@ -169,7 +171,7 @@ async def run_llm_discovery_followups_and_analysis(
     qa_pairs: list[dict[str, Any]],
     ask_once_fn: Callable[[str, str, int, str, str], Awaitable[dict[str, Any] | None]],
     prior_mold_rules: list[dict[str, Any]] | None = None,
-    max_followups: int = 6,
+    max_followups: int = 18,
 ) -> dict[str, Any]:
     """Use economical discovery LLM to ask targeted domain follow-up questions and synthesize Mold rules."""
     if not gateway.has_stage_llm(order_gateway):
@@ -184,53 +186,70 @@ async def run_llm_discovery_followups_and_analysis(
 
     brief_clean = {k: v for k, v in (brief or {}).items() if k != "mechanisms"}
     in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST")) and os.getenv("HARNESS_ALLOW_LIVE_PROVIDERS_IN_TEST") != "1"
+    round_budgets = [4] if order_kind == "change" else [10, 8]
     if people and max_followups > 0 and not in_pytest:
-        q_prompt = (
-            "You are a software systems analyst interviewing a new client.\n"
-            f"Client: {client_name}\nOrder ({order_kind}): {request_text}\n"
-            f"Brief: {json.dumps(brief_clean)[:2500]}\n"
-            f"Stakeholders: {json.dumps(stakeholder_list)}\n"
-            f"Tools: {json.dumps(tools_brief)[:3000]}\n"
-            f"Policy docs: {json.dumps(policy_pages)[:2500]}\n"
-            f"Already asked Q&A: {json.dumps(qa_pairs)[:3500]}\n\n"
-            f"Generate up to {max_followups} crisp, non-redundant follow-up questions targeting ambiguities, "
-            "cutoffs/time windows, monetary/quantity limits, approval thresholds, rejected-approval handling, "
-            "exceptions, duplicate/idempotency rules, scheduled tasks, or conflicting stakeholder answers.\n"
-            'Return strictly JSON: {"questions": [{"person_id": "...", "topic": "...", "question": "..."}]}'
-        )
-        try:
-            q_resp = await gateway.call_stage_chat(
-                run_id=run_id,
-                order_id=order_id,
-                product_id=product_id,
-                stage="discover",
-                order_gateway=order_gateway,
-                order_kind=order_kind,
-                messages=[
-                    {"role": "system", "content": "Output valid JSON only."},
-                    {"role": "user", "content": q_prompt},
-                ],
-                max_tokens=1400,
-                temperature=0.0,
-                timeout_seconds=30.0,
+        stakeholder_list = [
+            {"person_id": p.get("person_id"), "name": p.get("display_name") or p.get("name"), "role": p.get("role")}
+            for p in people
+        ]
+        remaining_budget = max_followups
+        for r_idx, r_limit in enumerate(round_budgets, 1):
+            take = min(r_limit, remaining_budget)
+            if take <= 0:
+                break
+            q_prompt = (
+                "You are a software systems analyst interviewing a new client.\n"
+                f"Client: {client_name}\nOrder ({order_kind}): {request_text}\n"
+                f"Brief: {json.dumps(brief_clean)[:3000]}\n"
+                f"Stakeholders: {json.dumps(stakeholder_list)}\n"
+                f"Tools: {json.dumps(tools_brief)[:4000]}\n"
+                f"Policy docs: {json.dumps(policy_pages)[:4000]}\n"
+                f"Already asked Q&A ({len(qa_pairs)} so far): {json.dumps(qa_pairs)[-6500:]}\n\n"
+                f"Interview round {r_idx}: Generate up to {take} crisp, domain-specific, non-redundant follow-up questions.\n"
+                "Target EVERY persona's specific scope (especially any persona with short/evasive answers or zero facts yet!), "
+                "all runtime tools (subscriptions/orders/kitchen cutoffs/accounts/payments/teamchat channels), exact thresholds & currencies, "
+                "approval rules & rejected-approval replies, photo/evidence requirements, cutoff timing, office/special account types, "
+                "scheduled jobs (`schedule.*`), and discrepancies vs public policy docs.\n"
+                'Return strictly JSON: {"questions": [{"person_id": "...", "topic": "...", "question": "..."}]}'
             )
-            q_obj = _extract_json_obj(q_resp.text)
-            valid_pids = {str(p.get("person_id")): str(p.get("role") or "stakeholder") for p in people}
-            fallback_pid = str(people[0].get("person_id"))
-            for item in (q_obj.get("questions") or [])[:max_followups]:
-                if not isinstance(item, dict):
-                    continue
-                pid = str(item.get("person_id") or fallback_pid).strip()
-                if pid not in valid_pids:
-                    pid = fallback_pid
-                question = str(item.get("question") or "").strip()
-                topic = str(item.get("topic") or "llm_followup").strip()[:48]
-                if question:
-                    rec = await ask_once_fn(pid, valid_pids[pid], 3, topic, question)
-                    if rec is not None:
-                        qa_pairs.append(rec)
-        except Exception:
-            pass
+            try:
+                q_resp = await gateway.call_stage_chat(
+                    run_id=run_id,
+                    order_id=order_id,
+                    product_id=product_id,
+                    stage="discover",
+                    order_gateway=order_gateway,
+                    order_kind=order_kind,
+                    messages=[
+                        {"role": "system", "content": "Output valid JSON only."},
+                        {"role": "user", "content": q_prompt},
+                    ],
+                    max_tokens=1800,
+                    temperature=0.0,
+                    timeout_seconds=30.0,
+                )
+                q_obj = _extract_json_obj(q_resp.text)
+                valid_pids = {str(p.get("person_id")): str(p.get("role") or "stakeholder") for p in people}
+                fallback_pid = str(people[0].get("person_id"))
+                asked_in_round = 0
+                for item in (q_obj.get("questions") or [])[:take]:
+                    if not isinstance(item, dict):
+                        continue
+                    pid = str(item.get("person_id") or fallback_pid).strip()
+                    if pid not in valid_pids:
+                        pid = fallback_pid
+                    question = str(item.get("question") or "").strip()
+                    topic = str(item.get("topic") or "llm_followup").strip()[:48]
+                    if question:
+                        rec = await ask_once_fn(pid, valid_pids[pid], 3, topic, question)
+                        if rec is not None:
+                            qa_pairs.append(rec)
+                            asked_in_round += 1
+                            remaining_budget -= 1
+                if asked_in_round == 0:
+                    break
+            except Exception:
+                break
 
     prior_section = ""
     if order_kind == "change" and prior_mold_rules:
@@ -251,8 +270,19 @@ async def run_llm_discovery_followups_and_analysis(
         "Return strictly JSON with:\n"
         "{\n"
         '  "domain": "snake_case_domain",\n'
-        '  "approval_limit_cents": int_or_null,\n'
-        '  "approval_channel": string_or_null,\n'
+        '  "approval_limit_cents": int_or_null,   // GENERAL payout approval threshold in minor units (strict >). Do NOT lower it for category-specific limits.\n'
+        '  "approval_channel": string_or_null,    // exact #channel for approvals (e.g. "#accounts")\n'
+        '  "intent_approval_limits": {"missing_item": int_or_null, "spoiled_item": int_or_null, "damage": int_or_null, "subscription_change": int_or_null, "address_change": int_or_null, "billing": int_or_null, "default": int_or_null},  // per-request-type payout approval thresholds in minor units; null = use general\n'
+        '  "policy_facts": {\n'
+        '    "min_notice_hours": int_or_null,      // hours before delivery/cutoff that changes are allowed (e.g. 48)\n'
+        '    "delivery_days": ["tuesday", ...],    // weekly delivery/pack days mentioned\n'
+        '    "cutoff_overrides": {"thursday": "tuesday 12:00"},  // changed cutoff day-times\n'
+        '    "photo_required_issue_types": ["spoiled", "damaged"],  // claim types needing photo/evidence before payout\n'
+        '    "contact_window_days": int_or_null,   // days after delivery within which claims are accepted (e.g. 7)\n'
+        '    "spoiled_photo_outcome": "refund|credit",  // payout method for verified spoiled claims\n'
+        '    "missing_item_outcome": "refund|credit",   // payout method for missing items\n'
+        '    "office_or_special_accounts": "..."   // special account rules (e.g. office accounts get credit)\n'
+        '  },\n'
         '  "scheduled_events": [{"kind": "schedule.X", "tool": "tool_name", "description": "..."}],\n'
         '  "rules": [\n'
         "    {\n"
@@ -318,9 +348,9 @@ async def llm_synthesize_standalone_app(
     stage = "repair" if repair_feedback else "generate"
     tools_json = _compact_tools_summary(discovery_context.get("tools") or [])
     policy_pages_json = json.dumps(discovery_context.get("policy_pages") or [], indent=2)[:4000]
-    qa_json = json.dumps(discovery_context.get("qa_pairs") or [], indent=2)[:6000]
+    qa_json = json.dumps(discovery_context.get("qa_pairs") or [], indent=2)[:14000]
     brief_clean = {k: v for k, v in (discovery_context.get("brief") or {}).items() if k != "mechanisms"}
-    brief_json = json.dumps(brief_clean, indent=2)[:3000]
+    brief_json = json.dumps(brief_clean, indent=2)[:4000]
     mold_compact = json.dumps(
         {
             "product_id": mold_dict.get("product_id"),
@@ -344,7 +374,7 @@ async def llm_synthesize_standalone_app(
         )
 
     prompt = (
-        f"Write a concise (<180 lines), self-contained Python 3.12 module `app.py` for client product `{product_id}` ({version}).\n"
+        f"Write a clean, complete (<320 lines), self-contained Python 3.12 module `app.py` for client product `{product_id}` ({version}).\n"
         "STRICT ARCHITECTURE & SAFETY RULES:\n"
         "1. Import ONLY Python stdlib + `from runtime_lib import StandaloneStore, evaluate_mold_rules_pure` + "
         "`from schema_compat import ToolSchemaRegistry, parse_virtual_date_safe, to_cents, unwrap_data_envelope, first_present, extract_amount_cents, has_prompt_injection`.\n"
@@ -363,8 +393,10 @@ async def llm_synthesize_standalone_app(
         "6. Route events robustly by `kind` + `payload` (NEVER hardcode only one string like `kind == 'helpdesk.ticket_created'` because callers send `ticket.created`, `ticket_event`, `box.*`, etc.!):\n"
         "   - `if kind in {'approval.decided', 'approval_decided'}:` check idempotency (`if not claimed: return ...`), fetch pending data from `self.store.get_business_operation(f'pending_approval:{self.product_id}:{approval_id}')`, execute deferred side effects ONLY if `approved` is True (accept boolean `approved` OR `decision == 'approved'`); if rejected (`approved` is False or `decision == 'rejected'`), notify customer (`helpdesk_reply` if in tools) with zero payout and return `{'status': 'handled', ...}`. NEVER fall through into ticket refund on an approval decision event!\n"
         "   - `elif 'schedule' in kind:` MUST run BEFORE ticket/order/refund logic! Never fall through from a scheduled job into ticket refund or payments_refund(order_id=None, amount=0)! Execute any configured scheduled task idempotently or return `{'status': 'handled', 'summary': 'Scheduled task handled'}`.\n"
-        "   - `else:` handle ANY customer/ticket/request event (`ticket.created`, etc., NEVER restrict ticket handling to only `kind == 'payments_refund'`!): call matching read/lookup tool(s) FIRST (`helpdesk_get_ticket` if `ticket_id` found; `payments_get` if `order_id` found and `payments_get` is in tools). After `unwrap_data_envelope(raw, tool=...)`, unwrap inner dicts (`ticket = unw.get('ticket') if isinstance(unw.get('ticket'), dict) else unw`).\n"
-        "     For change orders (e.g. posting notifications to `#approvals`), ADD the notification side effect while PRESERVING full ticket/order handling!\n"
+        "   - `else:` handle ANY customer/ticket/request event (`ticket.created`, etc., NEVER restrict to only one kind or only refunds!): implement ALL workflows supported by `TOOL SCHEMAS` & `STAKEHOLDER Q&A` & `POLICY PAGES` (e.g., lookup `helpdesk_get_ticket`, `orders_get`/`orders_search`/`orders_get_subscription`, `kitchen_get_cutoffs`, `payments_get`, subscription actions `skip`/`pause`/`cancel`/`swap`/`update_address`, credits/refunds, escalations, and `helpdesk_reply` + `helpdesk_set_status`!). After `unwrap_data_envelope(raw, tool=...)`, unwrap single inner wrapper dicts (`ticket = unw.get('ticket') if isinstance(unw.get('ticket'), dict) else unw`, `order = unw.get('order') if isinstance(unw.get('order'), dict) else unw`).\n"
+        "     NEVER refund or credit more than `payments_get` remaining balance (check `payments_get` before issuing payout to avoid `exceeds_remaining`), NEVER refund/act when escalated/ineligible/missing required photo/past cutoff, and ALWAYS send `helpdesk_reply` + `helpdesk_set_status` when appropriate!\n"
+        "     Use the EXACT `#channel` discovered from stakeholders/request (e.g., `#accounts` or discovered `approval_channel`) when calling `teamchat_request_approval` or `teamchat_post`.\n"
+        "     For change orders, apply new rules/thresholds/cutoffs cleanly to NEW events while preserving prior-version rules for tickets opened before the change!\n"
         "     Check duplicate/merged/escalation/ineligible conditions BEFORE issuing any refund/credit/mutation: if `ticket.get('status') in {'duplicate', 'merged'}` or `ticket.get('merged_into')` or `ticket.get('duplicate_of')` or `payload.get('duplicate_of')` or `payload.get('is_duplicate')` or `payload.get('original_ticket_id')`, resolve target `into_id = ticket.get('merged_into') or ticket.get('duplicate_of') or payload.get('original_ticket_id') or payload.get('duplicate_of')`; if `helpdesk_merge` is in tools and `into_id`, wrap `helpdesk_merge` inside `claim_business_operation(idempotency_key=f'op:helpdesk_merge:{ticket_id}', ...)` (NEVER merge twice!) and return `{'status': 'handled', ...}` immediately WITHOUT refund/credit/reply!\n"
         "     NEVER replay raw template strings from `mold['rules'][i]['action']['service_calls']` (those contain placeholder descriptions) AND NEVER check `'refund' in str(ticket.get('text', ''))`! Instead, write real Python business logic directly inside `handle_delivery` and build concrete argument dicts matching `TOOL SCHEMAS`!\n"
         "   - For approval checks: pass `amount_cents=amt_c` into `evaluate_policy_snapshot` AND explicitly check `((amt_c > approval_limit_cents) or bool(decision.get('requires_approval'))) and (MUTANT_MODE != 'bad_approval_cmp')` (NEVER look up `decision.get('check_approval_threshold')`, which is not a top-level return key!). When deferring: call `teamchat_request_approval`, extract `aid = (unwrap_data_envelope(req_res) or {}).get('approval_id')`, save pending concrete operation payload under `f'pending_approval:{self.product_id}:{aid}'`, and return `{'status': 'deferred', ...}`. NEVER defer when `amt_c <= approval_limit_cents` unless a rule explicitly sets `requires_approval=True`.\n"

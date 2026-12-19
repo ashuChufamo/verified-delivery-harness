@@ -346,13 +346,15 @@ class WorldClient:
             )
         args = arguments or {}
         try:
+            eff_deadline = deadline_seconds if deadline_seconds is not None else (20.0 if use_app_token else None)
+            eff_attempts = min(max_attempts, 5) if use_app_token else max_attempts
             res = await self._post_rpc(
                 "tools/call",
                 {"name": tool_name, "arguments": args},
                 use_app_token=use_app_token,
-                max_attempts=max_attempts,
+                max_attempts=eff_attempts,
                 timeout_seconds=timeout_seconds,
-                deadline_seconds=deadline_seconds,
+                deadline_seconds=eff_deadline,
                 expect_tool_envelope=True,
                 tool_label=tool_name,
             )

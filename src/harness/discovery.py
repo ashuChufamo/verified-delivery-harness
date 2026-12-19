@@ -162,6 +162,7 @@ class DiscoveryEngine:
             except Exception:
                 discovered_tools = []
         people = self._extract_people(brief)
+        prelim_domain = self._infer_domain(request_text, brief, discovered_tools)
 
         asked_normalized: set[str] = set()
         transcript: list[QAProvenance] = []
@@ -209,6 +210,26 @@ class DiscoveryEngine:
                         "change_delta",
                         f"Regarding the change '{change_text[:180]}': what exact thresholds, windows, or rules change from {prior_mold.get('version', 'v1')}, and do open/in-flight items keep the old rules?",
                     )
+        elif prelim_domain != "returns_and_refunds" and gateway_synthesize_fn is not None:
+            for person in people:
+                pid, role = person["person_id"], person["role"]
+                await ask_once(
+                    pid,
+                    role,
+                    1,
+                    "domain_rules_overview",
+                    f"For your area ({role}), what exact rules, deadlines/cutoffs, monetary limits, approval channels, and exceptions apply, and is anything on the public policy pages missing or outdated?",
+                )
+                await ask_once(
+                    pid,
+                    role,
+                    1,
+                    "domain_edge_cases",
+                    f"For your area ({role}), what special cases (such as account types, duplicates, rejections, escalations, error handling, or scheduled tasks) must the app follow?",
+                )
+                for idx, sq in enumerate(person.get("suggested_questions") or []):
+                    if isinstance(sq, str) and sq.strip():
+                        await ask_once(pid, role, 1, f"suggested_{idx+1}", sq.strip())
         else:
             for person in people:
                 pid, role = person["person_id"], person["role"]
@@ -291,8 +312,8 @@ class DiscoveryEngine:
                     "Missing requirement check: Are there any scheduled deliveries (`schedule.*`) or periodic tasks this app must execute?",
                 )
 
-        # Round 2B: Targeted single-topic probes (avoid keyword collisions across personas, stay within 60-question budget)
-        if not change_text and people:
+        # Round 2B: Targeted Halden probes only for returns_and_refunds domain; unseen domains use iterative LLM discovery
+        if not change_text and people and (prelim_domain == "returns_and_refunds" or gateway_synthesize_fn is None):
             it_p = self._find_person_by_bucket(people, "it")
             probe_specs = [
                 ("gift", sup or ops, "edge_gifts", "How are gift returns handled for a recipient?"),
@@ -331,22 +352,30 @@ class DiscoveryEngine:
 
         # Round 3: Optional live LLM synthesis of rules when gateway is available
         llm_rules: list[dict[str, Any]] | None = None
+        llm_analysis: dict[str, Any] = {}
         if gateway_synthesize_fn is not None and not brief.get("rules"):
             try:
-                llm_rules = await gateway_synthesize_fn(
+                synth = await gateway_synthesize_fn(
                     {
                         "request_text": request_text,
                         "change_text": change_text,
                         "brief": brief,
                         "tools": discovered_tools,
+                        "policy_pages": policy_pages,
                         "qa": [
                             {"question_id": t.question_id, "person_id": t.person_id, "role": t.role, "question": t.question, "answer": t.answer}
                             for t in transcript
                         ],
                     }
                 )
+                if isinstance(synth, dict):
+                    llm_analysis = synth
+                    llm_rules = synth.get("rules") if isinstance(synth.get("rules"), list) else None
+                elif isinstance(synth, list):
+                    llm_rules = synth
             except Exception:
                 llm_rules = None
+                llm_analysis = {}
 
         # Round 4: Explicit dynamic extraction of mold parameters from brief + transcript
         mold = self._compile_mold(
@@ -362,6 +391,7 @@ class DiscoveryEngine:
             change_text=change_text,
             prior_mold=prior_mold,
             llm_rules=llm_rules,
+            llm_analysis=llm_analysis,
         )
         validate_mold(mold)
         return brief, transcript, mold
@@ -470,9 +500,11 @@ class DiscoveryEngine:
         approval_cents_raw = self._extract_money_cents_from_text(
             change_text or full_text,
             [
-                r"approval\s+limit(?:\s+drops)?(?:\s+to)?\s*\$(\d+(?:\.\d{1,2})?)",
-                r"(?:above|over|>)\s*\$(\d+(?:\.\d{1,2})?)\s*(?:requires?|needs?|waits?\s+for)\s*approval",
-                r"limit\s*(?:is|=|:)\s*\$(\d+(?:\.\d{1,2})?)",
+                r"approval\s+limit(?:\s+drops|\s+changes)?(?:\s+to)?\s*[\$€£](\d+(?:\.\d{1,2})?)",
+                r"(?:above|over|>|exceeds?)\s*[\$€£](\d+(?:\.\d{1,2})?)[^.\n]{0,50}approval",
+                r"[\$€£](\d+(?:\.\d{1,2})?)[^.\n]{0,50}(?:needs?|requires?|waits?\s+for)\s+[\w'’\- ]{0,30}approval",
+                r"requires?\s+approval\s+(?:above|over|when\s+above)\s*[\$€£](\d+(?:\.\d{1,2})?)",
+                r"limit\s*(?:is|=|:)\s*[\$€£](\d+(?:\.\d{1,2})?)",
             ],
         )
         approval_cents, app_confirmed = learn_param(
@@ -561,7 +593,7 @@ class DiscoveryEngine:
             "Standard repeat-return escalation threshold",
         )
 
-        chan_match = re.search(r"(#[a-z0-9_-]+|\brefund-approvals\b)", full_text, re.IGNORECASE)
+        chan_match = re.search(r"(#[a-z0-9_-]+|\brefund-approvals\b)", (change_text or full_text), re.IGNORECASE)
         approval_channel, _ = learn_param(
             "approval_channel",
             chan_match.group(1) if chan_match else None,
@@ -610,6 +642,7 @@ class DiscoveryEngine:
         change_text: str | None,
         prior_mold: dict[str, Any] | None,
         llm_rules: list[dict[str, Any]] | None = None,
+        llm_analysis: dict[str, Any] | None = None,
     ) -> Mold:
         domain = self._infer_domain(request_text, brief, discovered_tools, client_name=client_name)
         params, explicit_defaults = self._learn_parameters(
@@ -619,6 +652,38 @@ class DiscoveryEngine:
             transcript=transcript,
             prior_mold=prior_mold,
         )
+
+        # Merge structured LLM analysis (approval limit/channel, schedules, policy facts)
+        # over regex/defaults — the analysis sees full Q&A + policy page context.
+        analysis = dict(llm_analysis or {})
+        prior_facts = dict(((prior_mold or {}).get("learned_params") or {}).get("policy_facts") or (prior_mold or {}).get("policy_facts") or {})
+        if analysis:
+            an_lim = analysis.get("approval_limit_cents")
+            if isinstance(an_lim, (int, float)) and an_lim > 0 and not params.get("approval_limit_confirmed"):
+                params["approval_limit_cents"] = int(an_lim)
+                params["approval_limit_confirmed"] = True
+                explicit_defaults = [d for d in explicit_defaults if d.get("field") != "approval_limit_cents"]
+            an_chan = analysis.get("approval_channel")
+            if isinstance(an_chan, str) and an_chan.strip().startswith("#"):
+                params["approval_channel"] = an_chan.strip()
+            an_facts = analysis.get("policy_facts")
+            merged_facts = dict(prior_facts)
+            if isinstance(an_facts, dict):
+                merged_facts.update({k: v for k, v in an_facts.items() if v is not None})
+            an_limits = analysis.get("intent_approval_limits")
+            if isinstance(an_limits, dict):
+                lim_map = dict(merged_facts.get("intent_approval_limits") or {})
+                for k, v in an_limits.items():
+                    if isinstance(v, (int, float)) and v > 0:
+                        lim_map[str(k)] = int(v)
+                if lim_map:
+                    merged_facts["intent_approval_limits"] = lim_map
+            if merged_facts:
+                params["policy_facts"] = merged_facts
+        elif prior_facts:
+            params["policy_facts"] = prior_facts
+        if "policy_facts" not in params:
+            params["policy_facts"] = {}
 
         # If brief or live LLM supplied structured rules, compile them; otherwise parse prose dynamically!
         brief_rules = llm_rules or brief.get("rules") or []
@@ -760,6 +825,21 @@ class DiscoveryEngine:
         ]
 
         scheduled_events = list(brief.get("scheduled_events") or [])
+        an_sched = analysis.get("scheduled_events")
+        if isinstance(an_sched, list) and an_sched:
+            sched_merged: list[dict[str, Any]] = []
+            for ev in an_sched:
+                if isinstance(ev, dict) and (ev.get("kind") or ev.get("tool")):
+                    sched_merged.append(
+                        {
+                            "kind": str(ev.get("kind") or "schedule.*"),
+                            "tool": ev.get("tool"),
+                            "args": ev.get("args") or {},
+                            "behavior": str(ev.get("description") or ev.get("behavior") or "Execute discovered periodic task idempotently using virtual_now"),
+                        }
+                    )
+            if sched_merged:
+                scheduled_events = sched_merged
         if not scheduled_events and params.get("scheduled_tool"):
             scheduled_events = [
                 {

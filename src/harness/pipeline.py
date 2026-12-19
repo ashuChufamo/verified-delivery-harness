@@ -165,8 +165,8 @@ class OrderPipeline:
         order: dict[str, Any],
         world_client: WorldClient | None,
         ctx: dict[str, Any],
-    ) -> list[dict[str, Any]] | None:
-        """Persist raw discovery context, run adaptive LLM follow-ups, and synthesize rules."""
+    ) -> dict[str, Any] | None:
+        """Persist raw discovery context, run adaptive LLM follow-ups, and synthesize rules + analysis."""
         from harness.unseen_llm import run_llm_discovery_followups_and_analysis
 
         order_id = str(order["order_id"])
@@ -272,8 +272,7 @@ class OrderPipeline:
         }
         ctx_path.write_text(json.dumps(ctx_payload, indent=2), encoding="utf-8")
 
-        rules = llm_result.get("rules") if isinstance(llm_result, dict) else None
-        return rules if isinstance(rules, list) and rules else None
+        return llm_result if isinstance(llm_result, dict) and llm_result else None
 
     async def run_order(self, order: dict[str, Any]) -> None:
         order_id = order["order_id"]

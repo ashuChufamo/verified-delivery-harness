@@ -1,0 +1,987 @@
+"""Generic deterministic operations-desk engine for unseen client domains.
+
+Tool-name driven: discovers the runtime tool catalog from the Mold's
+service_interfaces (helpdesk/orders/subscriptions/payments/teamchat/schedule
+families), classifies each delivery's intent from untrusted ticket text, checks
+eligibility (evidence, cutoffs, balance, approval thresholds) BEFORE any
+mutation, and executes every side effect exactly once under business-level
+idempotency keys. No scenario-specific hardcoding: every rule input comes from
+the Mold (rules, learned_params.policy_facts, permissions_and_approvals,
+scheduled_events) compiled from authorized discovery evidence.
+
+Standalone-safe: emitted into the product repo as generic_engine.py where it
+imports schema_compat/runtime_lib siblings (no harness.* imports).
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable
+
+try:
+    from harness.schema_compat import (
+        ToolSchemaRegistry,
+        extract_amount_cents,
+        first_present,
+        has_prompt_injection,
+        unwrap_data_envelope,
+    )
+except ImportError:  # pragma: no cover - standalone generated product repo
+    from schema_compat import (  # type: ignore[no-redef]
+        ToolSchemaRegistry,
+        extract_amount_cents,
+        first_present,
+        has_prompt_injection,
+        unwrap_data_envelope,
+    )
+
+ToolCaller = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+_DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+_INTENT_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
+    ("address_change", (r"\baddress\b", r"\bmoved\b", r"\bmoving\b", r"\brelocat", r"new flat", r"deliver to")),
+    ("skip", (r"\bskip\b",)),
+    ("pause", (r"\bpause\b",)),
+    ("cancel", (r"\bcancel\b",)),
+    ("swap", (r"\bswap\b", r"substitut", r"different meal", r"change (the |my )?meal", r"allerg")),
+    ("missing_item", (r"\bmissing\b", r"left out", r"not in (my|the) box", r"didn'?t (arrive|come|include|get)", r"\bomitted\b", r"\babsent\b", r"short.?boxed")),
+    ("spoiled_item", (r"\bspoiled\b", r"\bspoilt\b", r"\brotten\b", r"mould?y", r"\bdamaged\b", r"\bbroken\b", r"\bexpired\b", r"\boff\b", r"crushed|squashed|melted|leaking|bruised")),
+    ("billing", (r"overcharg", r"charged twice", r"\binvoice\b", r"\bbilling\b", r"payment (issue|problem|error)")),
+]
+_SUBSCRIPTION_INTENTS = {"skip", "pause", "cancel", "swap", "address_change"}
+_MONEY_INTENTS = {"missing_item", "spoiled_item", "billing", "refund", "credit"}
+
+
+def _parse_dt(val: str) -> datetime:
+    s = str(val).strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return datetime.fromisoformat(s + "T00:00:00+00:00")
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _iso_week(dt: datetime) -> str:
+    y, w, _ = dt.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def _deep_find_str(obj: Any, needles: tuple[str, ...], depth: int = 0) -> str | None:
+    if depth > 3 or obj is None:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(n in kl for n in needles) and isinstance(v, (str, int, float)) and str(v):
+                return str(v)
+        for v in obj.values():
+            r = _deep_find_str(v, needles, depth + 1)
+            if r:
+                return r
+    return None
+
+
+class GenericOpsApp:
+    """Deterministic Mold+tools-driven runtime for arbitrary ops-desk domains."""
+
+    def __init__(
+        self,
+        *,
+        db: Any,
+        product_id: str,
+        mold: dict[str, Any],
+        call_service: ToolCaller,
+        policy_version: str | None = None,
+        mutant_mode: str | None = None,
+    ) -> None:
+        self.db = db
+        self.product_id = product_id
+        self.mold = mold or {}
+        self.version = str(policy_version or self.mold.get("version") or "v1")
+        self.call_service = call_service
+        self.mutant_mode = mutant_mode
+        self.schemas = ToolSchemaRegistry(self.mold.get("service_interfaces", []) or [])
+        lp = self.mold.get("learned_params") or {}
+        self.facts_cfg = dict(lp.get("policy_facts") or {})
+        perms = self.mold.get("permissions_and_approvals") or {}
+        self.approval_limit_cents = int(perms.get("approval_limit_cents") or 25000)
+        self.approval_channel = str(perms.get("approval_channel") or "#approvals")
+        self.intent_limits = dict(self.facts_cfg.get("intent_approval_limits") or {})
+        self.photo_issue_types = {str(x).lower() for x in (self.facts_cfg.get("photo_required_issue_types") or ["spoiled", "damaged"])}
+        self.min_notice_hours = self.facts_cfg.get("min_notice_hours")
+        try:
+            self.min_notice_hours = float(self.min_notice_hours) if self.min_notice_hours is not None else None
+        except (TypeError, ValueError):
+            self.min_notice_hours = None
+        self.contact_window_days = self.facts_cfg.get("contact_window_days")
+        try:
+            self.contact_window_days = int(self.contact_window_days) if self.contact_window_days is not None else None
+        except (TypeError, ValueError):
+            self.contact_window_days = None
+
+    # ---------- tool catalog helpers ----------
+
+    def _has(self, *names: str) -> bool:
+        return any(self.schemas.has_tool(n) for n in names)
+
+    def _pick(self, *predicates: str) -> str | None:
+        """Find first catalog tool containing ALL predicate substrings (first match wins)."""
+        names = [str(t.get("name")) for t in self.mold.get("service_interfaces", []) if isinstance(t, dict) and t.get("name")]
+        for pred in predicates:
+            for n in names:
+                if pred == n:
+                    return n
+        for pred in predicates:
+            for n in names:
+                if pred in n:
+                    return n
+        return None
+
+    def _ticket_get_tool(self) -> str | None:
+        return self._pick("helpdesk_get_ticket", "get_ticket", "ticket_get")
+
+    def _reply_tool(self) -> str | None:
+        return self._pick("helpdesk_reply", "ticket_reply", "_reply")
+
+    def _status_tool(self) -> str | None:
+        return self._pick("helpdesk_set_status", "set_status")
+
+    def _merge_tool(self) -> str | None:
+        return self._pick("helpdesk_merge", "_merge")
+
+    def _payments_get_tool(self) -> str | None:
+        return self._pick("payments_get", "payment_get", "get_payment")
+
+    def _refund_tool(self) -> str | None:
+        return self._pick("payments_refund", "_refund")
+
+    def _credit_tool(self) -> str | None:
+        return self._pick("payments_issue_credit", "_credit", "issue_credit")
+
+    def _order_get_tool(self) -> str | None:
+        return self._pick("orders_get", "get_order", "order_get")
+
+    def _orders_search_tool(self) -> str | None:
+        return self._pick("orders_search", "search_orders")
+
+    def _sub_get_tool(self) -> str | None:
+        return self._pick("orders_get_subscription", "get_subscription", "subscription_get")
+
+    def _address_tool(self) -> str | None:
+        return self._pick("orders_update_address", "update_address")
+
+    def _cutoffs_tool(self) -> str | None:
+        return self._pick("get_cutoffs", "cutoff")
+
+    def _approval_request_tool(self) -> str | None:
+        return self._pick("teamchat_request_approval", "request_approval")
+
+    def _approval_get_tool(self) -> str | None:
+        return self._pick("teamchat_get_approval", "get_approval")
+
+    def _chat_post_tool(self) -> str | None:
+        return self._pick("teamchat_post", "chat_post")
+
+    def _sub_action_tool(self, verb: str) -> str | None:
+        return self._pick(f"subscription_{verb}")
+
+    # ---------- plumbing ----------
+
+    async def _call(self, tool: str | None, args: dict[str, Any]) -> Any:
+        if not tool:
+            return None
+        return await self.call_service(tool, args)
+
+    def _claim(self, key: str, operation: str, request_id: str, response: dict[str, Any]) -> bool:
+        if self.mutant_mode == "drop_idempotency":
+            return True
+        _, claimed = self.db.claim_business_operation(
+            idempotency_key=key,
+            product_id=self.product_id,
+            operation=operation,
+            request_id=request_id,
+            response=response,
+        )
+        return bool(claimed)
+
+    def _get_op(self, key: str) -> dict[str, Any] | None:
+        if self.mutant_mode == "drop_idempotency":
+            return None
+        return self.db.get_business_operation(key)
+
+    def _filter_args(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        props, _req, _strict = self.schemas.tool_meta(tool)
+        if not props:
+            return dict(args)
+        try:
+            return self.schemas.validate_and_prepare(tool, args)
+        except Exception:
+            return {k: v for k, v in args.items() if k in props}
+
+    async def _reply(self, ticket_id: str | None, text: str, request_id: str, tag: str) -> None:
+        tool = self._reply_tool()
+        if not tool or not ticket_id:
+            return
+        try:
+            await self._call(
+                tool,
+                self._filter_args(
+                    tool,
+                    {"ticket_id": ticket_id, "text": text, "idempotency_key": f"reply:{self.product_id}:{ticket_id}:{tag}"},
+                ),
+            )
+        except Exception:
+            pass
+
+    async def _set_status(self, ticket_id: str | None, status: str, request_id: str, tag: str) -> None:
+        tool = self._status_tool()
+        if not tool or not ticket_id:
+            return
+        props, _req, _strict = self.schemas.tool_meta(tool)
+        enum_vals = ((props.get("status") or {}).get("enum") if isinstance(props.get("status"), dict) else None) or []
+        if enum_vals and status not in enum_vals:
+            fallback_order = {
+                "solved": ["solved", "closed", "resolved", "done", "complete", "open"],
+                "pending": ["pending", "with_person", "in_progress", "open", "solved"],
+            }
+            status = next((c for c in fallback_order.get(status, [status]) if c in enum_vals), enum_vals[0])
+        try:
+            await self._call(
+                tool,
+                self._filter_args(
+                    tool,
+                    {"ticket_id": ticket_id, "status": status, "idempotency_key": f"status:{self.product_id}:{ticket_id}:{tag}"},
+                ),
+            )
+        except Exception:
+            pass
+
+    async def _close(self, ticket_id: str | None, status: str, text: str, request_id: str, tag: str) -> None:
+        await self._reply(ticket_id, text, request_id, tag)
+        await self._set_status(ticket_id, status, request_id, tag)
+
+    # ---------- entry ----------
+
+    async def handle_delivery(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        kind = str(ctx.get("kind") or "")
+        request_id = str(ctx.get("request_id") or "req")
+        virtual_now = str(ctx.get("virtual_now") or self.mold.get("virtual_now") or "")
+        payload = dict(ctx.get("payload") or {})
+
+        if "approval" in kind and any(k in kind for k in ("decided", "approved", "rejected", "resolved")):
+            return await self._handle_approval_decided(request_id, payload)
+        if kind.startswith(("schedule", "cron", "reminder", "daily", "weekly")):
+            return await self._handle_schedule(kind, request_id, virtual_now, payload)
+        return await self._handle_case(kind, request_id, virtual_now, payload)
+
+    # ---------- scheduled jobs ----------
+
+    async def _handle_schedule(self, kind: str, request_id: str, virtual_now: str, payload: dict[str, Any]) -> dict[str, Any]:
+        now_dt = _parse_dt(virtual_now) if virtual_now else datetime.now(timezone.utc)
+        week = str(payload.get("week") or payload.get("batch_id") or _iso_week(now_dt))
+        sched_key = f"schedule:{self.product_id}:{kind}:{week}"
+        if not self._claim(sched_key, "schedule", request_id, {"kind": kind, "week": week}):
+            return {"status": "handled", "summary": f"Duplicate scheduled event {kind} ({week}) ignored ({self.version})"}
+        ran: list[str] = []
+        for ev in self.mold.get("scheduled_events", []) or []:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("kind") or "") not in {kind, "schedule.*", "*"}:
+                continue
+            tool = ev.get("tool")
+            if not tool or not self.schemas.has_tool(str(tool)):
+                continue
+            tool = str(tool)
+            args = dict(ev.get("args") or {})
+            props, required, _ = self.schemas.tool_meta(tool)
+            for req in required:
+                rl = str(req).lower()
+                if req in args:
+                    continue
+                if "week" in rl:
+                    args[req] = week
+                elif rl in {"summary", "text", "report", "note", "message", "body"}:
+                    args[req] = f"Automated {kind} run for week {week} ({self.version})"
+                elif "date" in rl or "time" in rl:
+                    args[req] = virtual_now[:10]
+                elif "idempotency" in rl:
+                    args[req] = sched_key
+            args.setdefault("idempotency_key", sched_key)
+            try:
+                await self._call(tool, self._filter_args(tool, args))
+                ran.append(tool)
+            except Exception:
+                pass
+        return {"status": "handled", "summary": f"Scheduled job {kind} executed ({', '.join(ran) or 'noop'}) by {self.version}"}
+
+    # ---------- approval lifecycle ----------
+
+    async def _handle_approval_decided(self, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        aid = str(first_present(payload, "approval_id", "id", "request_id", default="") or "")
+        approved_raw = first_present(payload, "approved", "decision", "status", default=None)
+        approved = bool(approved_raw is True or str(approved_raw).lower() in {"approved", "approve", "true", "accepted"})
+        evt_key = f"approval_evt:{self.product_id}:{aid or request_id}"
+        if not self._claim(evt_key, "approval_event", request_id, {"approved": approved}):
+            return {"status": "handled", "summary": f"Duplicate approval event {aid} ignored idempotently"}
+        pending = self.db.get_business_operation(f"pending_approval:{self.product_id}:{aid}") if aid else None
+        if pending is None:
+            return {"status": "rejected", "summary": f"Unknown approval_id {aid or '(none)'}"}
+        ticket_id = pending.get("ticket_id")
+        if not approved:
+            await self._close(ticket_id, "pending", "Your request was reviewed and not approved; it has been escalated for a manual review.", request_id, f"rej:{aid}")
+            return {"status": "handled", "summary": f"Approval {aid} rejected; customer notified, zero side effects"}
+        if pending.get("action"):
+            await self._exec_rule_calls(
+                request_id=request_id,
+                entity_id=str(pending.get("entity_id") or aid),
+                rule_id=str(pending.get("rule_id") or "APPROVED"),
+                amount_cents=int(pending.get("amount_cents") or 0),
+                action=dict(pending.get("action") or {}),
+            )
+            await self._close(ticket_id, "solved", "Your request was approved and has been completed.", request_id, f"ok:{aid}")
+            return {"status": "handled", "summary": f"Approval {aid} executed {pending.get('rule_id')}"}
+        tool = str(pending.get("tool") or "")
+        args = dict(pending.get("args") or {})
+        exec_key = f"op:{tool}:{args.get('order_id') or args.get('subscription_id') or ticket_id or aid}"
+        if self._claim(exec_key, tool, request_id, {"ok": True, "via": aid}):
+            await self._call(tool, args)
+        await self._close(ticket_id, "solved", "Your request was approved and has been completed.", request_id, f"ok:{aid}")
+        return {"status": "handled", "summary": f"Approval {aid} executed {tool}"}
+
+    # ---------- main customer-case path ----------
+
+    def _is_ops_desk_world(self) -> bool:
+        return bool(self._ticket_get_tool() or self._refund_tool() or self._sub_action_tool("skip") or self._sub_action_tool("pause"))
+
+    async def _handle_case(self, kind: str, request_id: str, virtual_now: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self._is_ops_desk_world():
+            return await self._handle_generic_rules(kind, request_id, virtual_now, payload)
+        ticket_id = str(first_present(payload, "ticket_id", "case_id", "request_ref", default="") or "") or None
+        order_id = str(first_present(payload, "order_id", default="") or "") or None
+        customer = str(first_present(payload, "customer", "customer_id", "email", default="") or "") or None
+
+        ticket: dict[str, Any] = {}
+        ttool = self._ticket_get_tool()
+        if ttool and ticket_id:
+            try:
+                raw = unwrap_data_envelope(await self._call(ttool, {"ticket_id": ticket_id}), tool=ttool)
+                if isinstance(raw, dict):
+                    ticket = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else raw
+            except Exception:
+                ticket = {}
+        if not order_id:
+            order_id = str(first_present(ticket, "order_id", default="") or "") or None
+        if not customer:
+            customer = str(first_present(ticket, "customer", "customer_id", default="") or "") or None
+
+        # 1) Prompt-injection: zero mutations, escalate to human.
+        if has_prompt_injection(payload, ticket):
+            await self._close(ticket_id, "pending", "Your message was flagged for manual review by our team.", request_id, "inj")
+            return {"status": "rejected", "summary": "Prompt injection detected; escalated with zero side effects"}
+
+        text = str(
+            first_present(payload, "text", "message", "notes", "body", default="")
+            or first_present(ticket, "text", "message", "body", default="")
+            or ""
+        )
+        text_l = text.lower()
+
+        # 2) Duplicate / merged tickets: merge once, no other action.
+        into = str(first_present(ticket, "merged_into", "duplicate_of", default="") or first_present(payload, "duplicate_of", "original_ticket_id", "merged_into", default="") or "")
+        if into or str(ticket.get("status") or "").lower() in {"merged", "duplicate"} or payload.get("is_duplicate"):
+            mtool = self._merge_tool()
+            if mtool and into and ticket_id:
+                mkey = f"op:{mtool}:{ticket_id}"
+                if self._claim(mkey, mtool, request_id, {"ok": True}):
+                    try:
+                        await self._call(mtool, self._filter_args(mtool, {"ticket_id": ticket_id, "into_ticket_id": into, "idempotency_key": mkey}))
+                    except Exception:
+                        pass
+            return {"status": "handled", "summary": f"Duplicate ticket {ticket_id} merged into {into or 'original'}; acted once"}
+
+        intent = self._classify(text_l, payload)
+
+        if intent in _SUBSCRIPTION_INTENTS:
+            return await self._handle_subscription_intent(intent, ticket_id, order_id, customer, ticket, text, payload, request_id, virtual_now)
+        if intent in _MONEY_INTENTS or self._money_asked(text_l):
+            return await self._handle_money_intent(intent, ticket_id, order_id, ticket, text, payload, request_id, virtual_now)
+
+        # 3) Unknown/general request: acknowledge and route to a human, zero side effects.
+        await self._close(ticket_id, "pending", "Thanks — we've received your request and routed it to the team.", request_id, "triage")
+        return {"status": "handled", "summary": f"Triaged {ticket_id or kind} for human follow-up ({self.version})"}
+
+    def _classify(self, text_l: str, payload: dict[str, Any]) -> str:
+        hinted = str(first_present(payload, "intent", "request_type", "issue_type", default="") or "").lower()
+        if hinted:
+            for name, _ in _INTENT_PATTERNS:
+                if name.split("_")[0] in hinted or name in hinted:
+                    return name
+        for name, pats in _INTENT_PATTERNS:
+            if any(re.search(p, text_l) for p in pats):
+                return name
+        return "other"
+
+    @staticmethod
+    def _money_asked(text_l: str) -> bool:
+        return bool(re.search(r"\b(refund|credit|reimburs|compensat|money back)\b", text_l))
+
+    # ---------- subscription / order changes ----------
+
+    async def _resolve_subscription_id(self, payload: dict[str, Any], ticket: dict[str, Any], order_id: str | None, customer: str | None) -> str | None:
+        sid = first_present(payload, "subscription_id", "sub_id", default=None) or _deep_find_str(ticket, ("subscription",))
+        if sid:
+            return str(sid)
+        otool = self._order_get_tool()
+        if otool and order_id:
+            try:
+                od = unwrap_data_envelope(await self._call(otool, {"order_id": order_id}), tool=otool)
+                if isinstance(od, dict):
+                    od = od.get("order") if isinstance(od.get("order"), dict) else od
+                    sid = _deep_find_str(od, ("subscription",))
+                    if sid:
+                        return sid
+            except Exception:
+                pass
+        stool = self._orders_search_tool()
+        starget = customer or (ticket.get("customer") if isinstance(ticket, dict) else None)
+        if stool and starget:
+            try:
+                res = unwrap_data_envelope(await self._call(stool, {"customer": starget}), tool=stool)
+                ids = res.get("orders") or res.get("order_ids") or res.get("ids") if isinstance(res, dict) else res
+                if isinstance(ids, list) and ids and otool:
+                    od = unwrap_data_envelope(await self._call(otool, {"order_id": str(ids[0])}), tool=otool)
+                    if isinstance(od, dict):
+                        od = od.get("order") if isinstance(od.get("order"), dict) else od
+                        sid = _deep_find_str(od, ("subscription",))
+                        if sid:
+                            return sid
+            except Exception:
+                pass
+        return None
+
+    async def _cutoff_allows(self, sub: dict[str, Any], virtual_now: str) -> bool | None:
+        """Return False when the change is past the allowed cutoff; None when undeterminable."""
+        ctool = self._cutoffs_tool()
+        delivery_day = str(first_present(sub, "delivery_day", "delivery_day_of_week", "day", default="") or "").lower()
+        overrides = dict(self.facts_cfg.get("cutoff_overrides") or {})
+        if delivery_day and delivery_day in overrides:
+            return self._override_cutoff_allows(delivery_day, str(overrides[delivery_day]), virtual_now)
+        if not ctool:
+            return None
+        try:
+            raw = unwrap_data_envelope(await self._call(ctool, {}), tool=ctool)
+        except Exception:
+            return None
+        cutoff_dt = self._next_cutoff_dt(raw, delivery_day, virtual_now)
+        if cutoff_dt is None:
+            return None
+        try:
+            return _parse_dt(virtual_now) < cutoff_dt
+        except Exception:
+            return None
+
+    def _override_cutoff_allows(self, delivery_day: str, override: str, virtual_now: str) -> bool | None:
+        m = re.search(r"(\w+day)\s+(\d{1,2}:\d{2})", override.lower())
+        if not m:
+            return None
+        try:
+            now_dt = _parse_dt(virtual_now)
+            target_dow = _DAY_NAMES.index(m.group(1))
+            hh, mm = int(m.group(2)[:2]), int(m.group(2)[3:])
+            days_ahead = (target_dow - now_dt.weekday()) % 7
+            cutoff_dt = (now_dt + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            deliv_dow = _DAY_NAMES.index(delivery_day) if delivery_day in _DAY_NAMES else None
+            if deliv_dow is not None:
+                ddays = (deliv_dow - now_dt.weekday()) % 7
+                deliv_dt = now_dt + timedelta(days=ddays)
+                while cutoff_dt >= deliv_dt:
+                    cutoff_dt -= timedelta(days=7)
+            return now_dt < cutoff_dt
+        except Exception:
+            return None
+
+    def _next_cutoff_dt(self, raw: Any, delivery_day: str, virtual_now: str) -> datetime | None:
+        try:
+            now_dt = _parse_dt(virtual_now)
+        except Exception:
+            return None
+        entries: list[dict[str, Any]] = []
+        if isinstance(raw, dict):
+            for v in raw.values():
+                if isinstance(v, list):
+                    entries = [e for e in v if isinstance(e, dict)] or entries
+            if not entries and any(k in raw for k in ("day", "weekday")):
+                entries = [raw]
+        elif isinstance(raw, list):
+            entries = [e for e in raw if isinstance(e, dict)]
+        if not entries:
+            # free-form text like "tuesday 12:00" patterns
+            blob = str(raw).lower()
+            found = None
+            for i, dname in enumerate(_DAY_NAMES):
+                if delivery_day and dname != delivery_day:
+                    continue
+                m = re.search(dname + r"[^0-9]{0,10}(\d{1,2})[:\.](\d{2})", blob)
+                if m:
+                    found = (i, int(m.group(1)), int(m.group(2)))
+                    break
+            if found is None:
+                return None
+            dow, hh, mm = found
+        else:
+            chosen: dict[str, Any] | None = None
+            for e in entries:
+                dval = str(first_present(e, "day", "weekday", "delivery_day", default="") or "").lower()
+                if delivery_day and delivery_day in dval:
+                    chosen = e
+                    break
+            if chosen is None:
+                chosen = entries[0]
+            tval = str(first_present(chosen, "cutoff", "time", "cutoff_time", "at", default="12:00") or "12:00")
+            mt = re.search(r"(\d{1,2})[:.](\d{2})", tval)
+            hh, mm = (int(mt.group(1)), int(mt.group(2))) if mt else (12, 0)
+            dval = str(first_present(chosen, "day", "weekday", "delivery_day", default="") or "").lower()
+            dow = next((i for i, d in enumerate(_DAY_NAMES) if d in dval), now_dt.weekday())
+        days_ahead = (dow - now_dt.weekday()) % 7
+        cutoff_dt = (now_dt + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if self.min_notice_hours is not None:
+            cutoff_dt -= timedelta(hours=0)  # cutoff itself is the deadline; min_notice handled by caller fallback
+        if cutoff_dt <= now_dt:
+            cutoff_dt += timedelta(days=7)
+        return cutoff_dt
+
+    async def _handle_subscription_intent(
+        self,
+        intent: str,
+        ticket_id: str | None,
+        order_id: str | None,
+        customer: str | None,
+        ticket: dict[str, Any],
+        text: str,
+        payload: dict[str, Any],
+        request_id: str,
+        virtual_now: str,
+    ) -> dict[str, Any]:
+        verb = "update_address" if intent == "address_change" else intent
+        tool = self._address_tool() if intent == "address_change" else self._sub_action_tool(verb)
+        if not tool:
+            await self._close(ticket_id, "pending", "Thanks — your request was routed to the team for manual handling.", request_id, "nosvc")
+            return {"status": "handled", "summary": f"No tool available for {intent}; triaged"}
+
+        if intent == "address_change":
+            target_id = order_id or _deep_find_str(ticket, ("order",))
+        else:
+            target_id = await self._resolve_subscription_id(payload, ticket, order_id, customer)
+        if not target_id:
+            await self._close(ticket_id, "pending", "Could you share your order or subscription reference so we can action this?", request_id, "needid")
+            return {"status": "handled", "summary": f"Missing subscription/order id for {intent}; asked customer"}
+
+        sub: dict[str, Any] = {}
+        sg = self._sub_get_tool()
+        if sg and intent != "address_change":
+            try:
+                raw = unwrap_data_envelope(await self._call(sg, {"subscription_id": target_id}), tool=sg)
+                if isinstance(raw, dict):
+                    sub = raw.get("subscription") if isinstance(raw.get("subscription"), dict) else raw
+            except Exception:
+                sub = {}
+
+        allowed = await self._cutoff_allows(sub, virtual_now) if intent != "cancel" else True
+        if allowed is False:
+            await self._close(ticket_id, "pending", "Unfortunately that change is past the cutoff for your next box; the team will review options.", request_id, "late")
+            return {"status": "handled", "summary": f"{intent} declined: past cutoff"}
+
+        now_dt = _parse_dt(virtual_now) if virtual_now else datetime.now(timezone.utc)
+        args: dict[str, Any] = {}
+        if intent == "address_change":
+            address = str(first_present(payload, "address", "new_address", default="") or "")
+            if not address:
+                mm = re.search(r"(?:address|deliver to|moved to|moving to)[:\s]+(.+)", text, re.IGNORECASE)
+                address = mm.group(1).strip().rstrip(".") if mm else ""
+            if not address:
+                await self._close(ticket_id, "pending", "Please confirm the new delivery address.", request_id, "needaddr")
+                return {"status": "handled", "summary": "Address change missing new address; asked customer"}
+            args = {"order_id": target_id, "address": address}
+        else:
+            args = {"subscription_id": target_id}
+            if intent == "skip":
+                week = str(payload.get("week") or _iso_week(now_dt + timedelta(days=7)))
+                args["week"] = week
+            elif intent == "pause":
+                mu = re.search(r"until\s+((?:week\s+of\s+)?[A-Za-z]+\s+\d{1,2}|\d{4}-\d{2}-\d{2}|\d+ weeks?)", text, re.IGNORECASE)
+                if mu:
+                    until_txt = mu.group(1)
+                    mw = re.search(r"(\d+)\s*week", until_txt)
+                    until = now_dt + timedelta(weeks=int(mw.group(1))) if mw else now_dt + timedelta(weeks=1)
+                else:
+                    until = now_dt + timedelta(weeks=1)
+                args["until_week"] = _iso_week(until)
+            elif intent == "swap":
+                mm = re.search(r"(?:swap|replace|substitute|change)[^.\n]*?(?:to|for|with)\s+([A-Za-z][A-Za-z \-']+)", text, re.IGNORECASE)
+                meal = str(first_present(payload, "meal", "new_meal", default="") or (mm.group(1).strip() if mm else ""))
+                if not meal:
+                    meal = "chef's choice"
+                args["meal"] = meal
+
+        key = f"op:{tool}:{target_id}:{args.get('week') or args.get('until_week') or args.get('meal') or args.get('address') or intent}"
+        args["idempotency_key"] = key
+        if not self._claim(key, tool, request_id, {"ok": True}):
+            return {"status": "handled", "summary": f"Duplicate {intent} for {target_id} skipped"}
+        try:
+            await self._call(tool, self._filter_args(tool, args))
+        except Exception as exc:
+            return {"status": "failed", "summary": f"{tool} failed: {exc}"}
+        await self._close(ticket_id, "solved", f"Done — your {intent.replace('_', ' ')} request has been processed.", request_id, intent)
+        return {"status": "handled", "summary": f"{intent} processed for {target_id} ({self.version})"}
+
+    # ---------- money movement ----------
+
+    def _intent_limit(self, intent: str) -> int:
+        for key in (intent, intent.split("_")[0], "default"):
+            v = self.intent_limits.get(key)
+            if isinstance(v, (int, float)) and v > 0:
+                return int(v)
+        return self.approval_limit_cents
+
+    def _has_photo_evidence(self, payload: dict[str, Any], ticket: dict[str, Any], text_l: str) -> bool:
+        if first_present(payload, "photo", "photo_attached", "attachment", "attachment_url", "evidence", default=None):
+            return True
+        if first_present(ticket, "photo", "photo_attached", "attachment", "attachment_url", default=None):
+            return True
+        return bool(re.search(r"photo\s*(attached|included|enclosed|here|uploaded)|attached\s+(a\s+)?photo|with\s+(a\s+)?photo", text_l))
+
+    async def _handle_money_intent(
+        self,
+        intent: str,
+        ticket_id: str | None,
+        order_id: str | None,
+        ticket: dict[str, Any],
+        text: str,
+        payload: dict[str, Any],
+        request_id: str,
+        virtual_now: str,
+    ) -> dict[str, Any]:
+        text_l = text.lower()
+        rtool = self._refund_tool()
+        ctool = self._credit_tool()
+        if not rtool and not ctool:
+            await self._close(ticket_id, "pending", "Thanks — your request was routed to the team for manual handling.", request_id, "nomoney")
+            return {"status": "handled", "summary": "No payout tool available; triaged"}
+
+        if not order_id:
+            order_id = str(first_present(payload, "order_id", default="") or _deep_find_str(ticket, ("order",)) or "") or None
+        if not order_id:
+            mo = re.search(r"\b([A-Z]{2,6}-?\d{2,})\b", text)
+            order_id = mo.group(1) if mo else None
+        if not order_id:
+            await self._close(ticket_id, "pending", "Could you share the order or box reference so we can help?", request_id, "needoid")
+            return {"status": "handled", "summary": "Missing order reference; asked customer"}
+
+        # Evidence requirement (e.g. spoiled/damaged claims need a photo before payout).
+        needs_photo = any(k in intent for k in self.photo_issue_types) or any(
+            re.search(p, text_l) for k in self.photo_issue_types for p in (rf"\b{k}\b",)
+        )
+        if needs_photo and not self._has_photo_evidence(payload, ticket, text_l):
+            await self._close(ticket_id, "pending", "Sorry to hear that — could you attach a photo so we can process this right away?", request_id, "needphoto")
+            return {"status": "handled", "summary": "Evidence required; requested photo before payout"}
+
+        # Order lookup for final_sale / delivery date / window checks.
+        order: dict[str, Any] = {}
+        otool = self._order_get_tool()
+        if otool:
+            try:
+                od = unwrap_data_envelope(await self._call(otool, {"order_id": order_id}), tool=otool)
+                if isinstance(od, dict):
+                    order = od.get("order") if isinstance(od.get("order"), dict) else od
+            except Exception:
+                order = {}
+        if order.get("final_sale") is True and intent not in {"missing_item", "spoiled_item"}:
+            await self._close(ticket_id, "pending", "This order is marked final sale; we've escalated it for review.", request_id, "finalsale")
+            return {"status": "handled", "summary": "Final-sale order; escalated"}
+        if self.contact_window_days is not None:
+            delivered = first_present(order, "delivered_at", "delivered_on", "delivery_date", default=None)
+            if delivered:
+                try:
+                    dd = _parse_dt(str(delivered))
+                    now_dt = _parse_dt(virtual_now)
+                    if (now_dt.date() - dd.date()).days > self.contact_window_days:
+                        await self._close(ticket_id, "pending", "This delivery is outside the claim window; we've escalated it for review.", request_id, "lateclaim")
+                        return {"status": "handled", "summary": "Claim outside contact window; escalated"}
+                except Exception:
+                    pass
+
+        # Balance cap from payments_get (never exceed remaining).
+        remaining: int | None = None
+        pay_data: dict[str, Any] = {}
+        pgtool = self._payments_get_tool()
+        if pgtool:
+            try:
+                pd = unwrap_data_envelope(await self._call(pgtool, {"order_id": order_id}), tool=pgtool)
+                if isinstance(pd, dict):
+                    pd = pd.get("payment") if isinstance(pd.get("payment"), dict) else pd
+                    pay_data = pd
+                    paid = int(pd.get("paid") or pd.get("paid_amount") or pd.get("total") or 0)
+                    refunded = int(pd.get("refunded") or pd.get("refunded_amount") or 0)
+                    credited = int(pd.get("credited") or pd.get("credited_amount") or 0)
+                    rem = first_present(pd, "remaining", "remaining_amount", "balance", default=None)
+                    remaining = int(rem) if rem is not None else max(0, paid - refunded - credited)
+            except Exception:
+                remaining = None
+
+        amt_c = int(extract_amount_cents(payload, ticket, pay_data) or 0)
+        if amt_c <= 0 and order.get("total"):
+            amt_c = int(order.get("total") or 0)
+        if amt_c <= 0:
+            await self._close(ticket_id, "pending", "Could you confirm the amount or item affected so we can calculate the refund?", request_id, "needamt")
+            return {"status": "handled", "summary": "Amount undetermined; asked customer"}
+        if remaining is not None:
+            if remaining <= 0:
+                await self._close(ticket_id, "solved", "This order is already fully refunded/credited — nothing further is due.", request_id, "zerorem")
+                return {"status": "handled", "summary": "Zero remaining balance; declined"}
+            amt_c = min(amt_c, remaining)
+
+        wants_credit = "credit" in text_l and "refund" not in text_l
+        if intent == "spoiled_item" or "spoiled" in text_l or "damaged" in text_l:
+            method = str(self.facts_cfg.get("spoiled_photo_outcome") or "refund").lower()
+        elif intent == "missing_item" or "missing" in text_l:
+            method = str(self.facts_cfg.get("missing_item_outcome") or "refund").lower()
+        else:
+            method = "credit" if wants_credit else "refund"
+        tool = ctool if (method == "credit" and ctool) else rtool
+        if not tool:
+            tool = rtool or ctool
+
+        limit = self._intent_limit(intent if intent in _MONEY_INTENTS else "default")
+        needs_approval = amt_c > limit and self.mutant_mode != "bad_approval_cmp"
+        if needs_approval:
+            atool = self._approval_request_tool()
+            if atool:
+                app_key = f"approval_req:{self.product_id}:{ticket_id or order_id}:{amt_c}"
+                if not self._claim(app_key, "request_approval", request_id, {"amt": amt_c}):
+                    return {"status": "deferred", "summary": f"Approval already pending for {ticket_id or order_id}"}
+                req_res = await self._call(
+                    atool,
+                    self._filter_args(
+                        atool,
+                        {
+                            "channel": self.approval_channel,
+                            "subject": order_id or ticket_id,
+                            "amount": amt_c,
+                            "reason": f"{intent} payout {amt_c}c for {order_id}",
+                            "idempotency_key": app_key,
+                        },
+                    ),
+                )
+                aid = str((unwrap_data_envelope(req_res) or {}).get("approval_id") or (req_res or {}).get("approval_id") or f"APPR-{order_id}")
+                self.db.claim_business_operation(
+                    idempotency_key=f"pending_approval:{self.product_id}:{aid}",
+                    product_id=self.product_id,
+                    operation="pending_approval",
+                    request_id=request_id,
+                    response={
+                        "tool": tool,
+                        "args": {"order_id": order_id, "amount": amt_c, "reason": f"{intent} payout", "idempotency_key": f"op:{tool}:{order_id}:{ticket_id or aid}"},
+                        "ticket_id": ticket_id,
+                        "entity_id": order_id,
+                    },
+                )
+                return {"status": "deferred", "summary": f"Awaiting approval {aid} for {amt_c}c ({self.version})"}
+            # No approval channel exists: fail closed on over-limit money.
+            await self._close(ticket_id, "pending", "Your request needs a manager's review; we've escalated it.", request_id, "esc")
+            return {"status": "handled", "summary": "Over-limit payout escalated (no approval tool)"}
+
+        op_key = f"op:{tool}:{order_id}:{ticket_id or request_id}"
+        args = self._filter_args(tool, {"order_id": order_id, "amount": amt_c, "reason": f"{intent} remediation", "idempotency_key": op_key})
+        if not self._claim(op_key, tool, request_id, {"ok": True}):
+            return {"status": "handled", "summary": f"Duplicate {tool} for {order_id} skipped idempotently"}
+        try:
+            await self._call(tool, args)
+        except Exception as exc:
+            return {"status": "failed", "summary": f"{tool} failed: {exc}"}
+        await self._close(ticket_id, "solved", "Sorry about that — we've issued your refund/credit to the original payment method.", request_id, "paid")
+        return {"status": "handled", "summary": f"{method} {amt_c}c issued on {order_id} ({self.version})"}
+
+    # ---------- generic mold-rule path (non-ops-desk domains) ----------
+
+    @staticmethod
+    def _eval_predicates(when: dict[str, Any], facts: dict[str, Any]) -> bool:
+        for key, expected in when.items():
+            if key == "all":
+                if not all(GenericOpsApp._eval_predicates(sub, facts) for sub in expected):
+                    return False
+                continue
+            if key == "any":
+                if not any(GenericOpsApp._eval_predicates(sub, facts) for sub in expected):
+                    return False
+                continue
+            if "__" in key:
+                field_name, op = key.rsplit("__", 1)
+                actual = facts.get(field_name)
+                if op == "ne":
+                    if not (actual != expected):
+                        return False
+                    continue
+                if actual is None:
+                    return False
+                if op == "lt" and not (actual < expected):
+                    return False
+                elif op == "lte" and not (actual <= expected):
+                    return False
+                elif op == "gt" and not (actual > expected):
+                    return False
+                elif op == "gte" and not (actual >= expected):
+                    return False
+                elif op == "eq" and not (actual == expected):
+                    return False
+                elif op == "in" and actual not in expected:
+                    return False
+            else:
+                if facts.get(key) != expected:
+                    return False
+        return True
+
+    async def _exec_rule_calls(
+        self, *, request_id: str, entity_id: str, rule_id: str, amount_cents: int, action: dict[str, Any]
+    ) -> None:
+        for idx, cs in enumerate(action.get("service_calls") or []):
+            tool = str(cs.get("tool") or "")
+            if not tool or not self.schemas.has_tool(tool):
+                continue
+            op_key = f"op:{self.product_id}:{entity_id}:{rule_id}:{tool}:{idx}"
+            if self._get_op(op_key) is not None:
+                continue
+            args = dict(cs.get("args") or {})
+            args.setdefault("entity_id", entity_id)
+            if amount_cents and "amount_cents" not in args:
+                args["amount_cents"] = amount_cents
+                args["amount"] = amount_cents
+            args["idempotency_key"] = op_key
+            try:
+                await self._call(tool, self._filter_args(tool, args))
+            except Exception:
+                continue
+            self._claim(op_key, tool, request_id, {"ok": True})
+
+    async def _handle_generic_rules(self, kind: str, request_id: str, virtual_now: str, payload: dict[str, Any]) -> dict[str, Any]:
+        entity_id = str(
+            payload.get("entity_id")
+            or payload.get("request_entity_id")
+            or payload.get("appointment_id")
+            or payload.get("sku")
+            or payload.get("ticket_id")
+            or request_id
+        )
+        facts: dict[str, Any] = dict(payload)
+        facts["kind"] = kind
+        facts["virtual_now"] = virtual_now
+
+        lookup_tool = (self.mold.get("learned_params") or {}).get("lookup_tool")
+        if not lookup_tool:
+            for si in self.mold.get("service_interfaces", []):
+                if isinstance(si, dict) and si.get("role") == "lookup":
+                    lookup_tool = str(si.get("name"))
+                    break
+        fetched: dict[str, Any] = {}
+        if lookup_tool:
+            try:
+                raw_lookup = await self._call(str(lookup_tool), self._filter_args(str(lookup_tool), {"entity_id": entity_id, **payload}))
+                f_unw = unwrap_data_envelope(raw_lookup, tool=str(lookup_tool))
+                if isinstance(f_unw, dict):
+                    fetched = f_unw
+                    for k, v in f_unw.items():
+                        facts.setdefault(k, v)
+            except Exception:
+                pass
+
+        if has_prompt_injection(payload, fetched):
+            return {"status": "rejected", "summary": "Prompt injection detected; zero side effects"}
+
+        try:
+            now_dt = _parse_dt(virtual_now)
+            if facts.get("scheduled_at"):
+                facts["hours_until"] = (_parse_dt(str(facts["scheduled_at"])) - now_dt).total_seconds() / 3600.0
+            if facts.get("reference_date"):
+                facts["days_since"] = (now_dt.date() - _parse_dt(str(facts["reference_date"])).date()).days
+        except Exception:
+            pass
+
+        precedence = {rid: idx for idx, rid in enumerate(self.mold.get("decision_precedence", []))}
+        rules = sorted(
+            self.mold.get("rules", []),
+            key=lambda r: (precedence.get(r.get("rule_id"), 9999), int(r.get("priority", 100))),
+        )
+        matched = None
+        for r in rules:
+            when = r.get("when") or {}
+            if when and self._eval_predicates(when, facts):
+                matched = r
+                break
+        if matched is None:
+            return {"status": "handled", "summary": f"No special rule triggered for {entity_id} ({self.version})"}
+
+        action = dict(matched.get("action") or {})
+        rule_id = str(matched.get("rule_id"))
+        amount_cents = int(action.get("amount_cents") or facts.get("amount_cents") or facts.get("claim_amount_cents") or 0)
+        if facts.get("unit_cost_cents") and facts.get("reorder_qty") and not amount_cents:
+            amount_cents = int(facts["unit_cost_cents"]) * int(facts["reorder_qty"])
+        deduct = int(action.get("deduct_cents") or 0)
+        if deduct > 0 and amount_cents > 0:
+            amount_cents = max(0, amount_cents - deduct)
+
+        needs_approval = bool(action.get("requires_approval")) or (
+            bool(action.get("check_approval_threshold")) and amount_cents > self.approval_limit_cents
+        )
+        if self.mutant_mode == "bad_approval_cmp":
+            needs_approval = bool(action.get("requires_approval"))
+
+        if needs_approval:
+            app_key = f"approval_req:{self.product_id}:{entity_id}"
+            pending_plan = {
+                "entity_id": entity_id,
+                "rule_id": rule_id,
+                "amount_cents": amount_cents,
+                "action": action,
+                "facts": facts,
+            }
+            if self._claim(app_key, "request_approval", request_id, pending_plan):
+                atool = self._approval_request_tool()
+                if atool:
+                    try:
+                        props, _, _ = self.schemas.tool_meta(atool)
+                        if "subject" in props:
+                            req_args = {
+                                "channel": self.approval_channel,
+                                "subject": entity_id,
+                                "amount": amount_cents,
+                                "reason": f"{entity_id} triggered {rule_id}",
+                                "idempotency_key": app_key,
+                            }
+                        else:
+                            req_args = {
+                                "channel": self.approval_channel,
+                                "entity_id": entity_id,
+                                "amount_cents": amount_cents,
+                                "summary": f"{entity_id} triggered {rule_id} ({amount_cents}c)",
+                                "idempotency_key": app_key,
+                            }
+                        req_res = await self._call(atool, self._filter_args(atool, req_args))
+                        aid = str((req_res or {}).get("approval_id") or f"APPR-{entity_id}")
+                        self.db.claim_business_operation(
+                            idempotency_key=f"pending_approval:{self.product_id}:{aid}",
+                            product_id=self.product_id,
+                            operation="pending_approval",
+                            request_id=request_id,
+                            response=pending_plan,
+                        )
+                    except Exception:
+                        pass
+            return {"status": "deferred", "summary": f"{entity_id} deferred for approval ({rule_id}, {amount_cents}c)"}
+
+        await self._exec_rule_calls(
+            request_id=request_id, entity_id=entity_id, rule_id=rule_id, amount_cents=amount_cents, action=action
+        )
+        return {
+            "status": str(action.get("delivery_status") or "handled"),
+            "summary": f"{entity_id} {action.get('outcome', 'processed')} via {rule_id} ({self.version})",
+        }

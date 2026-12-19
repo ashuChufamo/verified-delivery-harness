@@ -1,0 +1,25 @@
+{
+  "version": "v2",
+  "domain": "general_operations",
+  "rule_coverage": {
+    "R1": [
+      "CHK-R1"
+    ],
+    "R2": [
+      "CHK-R2",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER"
+    ],
+    "R2b": [
+      "CHK-R2b"
+    ],
+    "R3": [
+      "CHK-R3"
+    ],
+    "R4": [
+      "CHK-R4"
+    ]
+  }
+}

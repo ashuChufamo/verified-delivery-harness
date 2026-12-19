@@ -1,0 +1,28 @@
+{
+  "version": "v1",
+  "domain": "general_operations",
+  "rule_coverage": {
+    "R1": [
+      "CHK-R1",
+      "EX-E2E-1",
+      "EX-E2E-4"
+    ],
+    "R2": [
+      "CHK-R2",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "CHK-R2-EQ",
+      "CHK-R2-OVER",
+      "EX-E2E-2",
+      "EX-E2E-3",
+      "EX-E2E-5"
+    ],
+    "R3": [
+      "CHK-R3"
+    ],
+    "EX-E2E-ADVISORY": [
+      "EX-E2E-1: none of required tools ['helpdesk_set_status'] called (called=['helpdesk_get_ticket', 'payments_get'])",
+      "EX-E2E-4: none of required tools ['helpdesk_set_status'] called (called=['helpdesk_get_ticket', 'payments_get'])"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "version": "v2",
+  "domain": "general_operations",
+  "rule_coverage": {
+    "RULE-APPROVE-AND-FULFILL": [
+      "CHK-RULE-FULFILL",
+      "CHK-RULE-FULFILL-EQ",
+      "CHK-RULE-FULFILL-OVER",
+      "CHK-RULE-FULFILL-EQ",
+      "CHK-RULE-FULFILL-OVER"
+    ]
+  }
+}

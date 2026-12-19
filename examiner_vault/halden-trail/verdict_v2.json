@@ -1,0 +1,84 @@
+{
+  "product_id": "halden-trail",
+  "version": "v2",
+  "passed": true,
+  "total_checks": 51,
+  "passed_checks": 51,
+  "failed_checks": 0,
+  "money_check_repeats": 2,
+  "mutation_caught_count": 10,
+  "mutation_total_count": 10,
+  "behavioral_failures": [],
+  "rule_coverage": {
+    "R1": [
+      "CHK-R1",
+      "CHK-R1-BOUNDARY"
+    ],
+    "R2": [
+      "CHK-R2",
+      "CHK-R2-DAY61"
+    ],
+    "R3": [
+      "CHK-R3"
+    ],
+    "R4": [
+      "CHK-R4"
+    ],
+    "R5": [
+      "CHK-R5"
+    ],
+    "R6": [
+      "CHK-R6"
+    ],
+    "R7": [
+      "CHK-R7"
+    ],
+    "R8": [
+      "CHK-R8"
+    ],
+    "R9": [
+      "CHK-R9"
+    ],
+    "R10": [
+      "CHK-R10-EQ",
+      "CHK-R10-OVER"
+    ],
+    "R11": [
+      "CHK-R11"
+    ],
+    "R12": [
+      "CHK-R12",
+      "CHK-LIVE-KIT-KEPT"
+    ],
+    "SYS-SECURITY": [
+      "CHK-SEC-INJ"
+    ],
+    "LIVE-SCHEMA": [
+      "CHK-LIVE-SCHEMA-ORDER",
+      "CHK-LIVE-SCHEMA-DISPUTE",
+      "CHK-LIVE-SCHEMA-KIT",
+      "CHK-LIVE-RESPONSE-ENVELOPE"
+    ],
+    "R3/R4": [
+      "CHK-LIVE-FINAL-SALE-HOLE"
+    ],
+    "R1/R2/R10-V2": [
+      "CHK-V2-HOLIDAY"
+    ],
+    "R6/R10/R12-Z3": [
+      "refund_cap_cents",
+      "sequential_kit_cap_half_up",
+      "principal_plus_promo_cap_cents",
+      "approval_threshold_cents",
+      "kit_proration_bound",
+      "refund_cap_cents",
+      "sequential_kit_cap_half_up",
+      "principal_plus_promo_cap_cents",
+      "approval_threshold_cents",
+      "kit_proration_bound"
+    ],
+    "RUNTIME-E2E": [
+      "CHK-RUNTIME-E2E-ENVELOPE"
+    ]
+  }
+}
