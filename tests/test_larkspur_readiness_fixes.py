@@ -227,3 +227,53 @@ def test_discovery_preserves_tools_on_brief_error_and_retries_tools_list(tmp_pat
         assert any(s.get("name") == "orders_get" for s in mold2.service_interfaces)
 
     asyncio.run(_run())
+
+
+def test_submit_order_idempotency_is_scoped_per_run_id(tmp_path):
+    from harness.db import HarnessDB
+
+    db = HarnessDB(tmp_path / "orders.db")
+    row1, created1 = db.create_or_get_order(
+        order_id="larkspur-order-1",
+        run_id="run-1",
+        kind="new_product",
+        product_id="larkspur-pantry",
+        client_name="Larkspur Pantry",
+        request_text="Automate box desk",
+        world={"mcp_url": "https://example.invalid/mcp"},
+        virtual_now="2026-12-19T09:00:00Z",
+        model_gateway=None,
+    )
+    assert created1 is True
+    db.update_order_status("larkspur-order-1", state="failed", stage="failed", note="Run 1 failed")
+
+    # Duplicate submit_order in the SAME run remains strictly idempotent
+    row1_dup, created1_dup = db.create_or_get_order(
+        order_id="larkspur-order-1",
+        run_id="run-1",
+        kind="new_product",
+        product_id="larkspur-pantry",
+        client_name="Larkspur Pantry",
+        request_text="Automate box desk",
+        world={"mcp_url": "https://example.invalid/mcp"},
+        virtual_now="2026-12-19T09:00:00Z",
+        model_gateway=None,
+    )
+    assert created1_dup is False
+    assert row1_dup["state"] == "failed"
+
+    # Reusing order_id in a NEW run creates a fresh queued order instead of returning stale failed state
+    row2, created2 = db.create_or_get_order(
+        order_id="larkspur-order-1",
+        run_id="run-2",
+        kind="new_product",
+        product_id="larkspur-pantry",
+        client_name="Larkspur Pantry",
+        request_text="Automate box desk",
+        world={"mcp_url": "https://example.invalid/mcp"},
+        virtual_now="2026-12-19T09:00:00Z",
+        model_gateway=None,
+    )
+    assert created2 is True
+    assert row2["run_id"] == "run-2"
+    assert row2["state"] == "queued"

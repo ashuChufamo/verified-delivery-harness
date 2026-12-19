@@ -286,6 +286,9 @@ class OrderPipeline:
         self.budget_guard.initialize_run(run_id, self.config.budget_usd)
 
         try:
+            if kind == "new_product":
+                for cache_file in self.examiner_vault.vault_root.glob(f"{product_id}_*_e2e_cases.json"):
+                    cache_file.unlink(missing_ok=True)
             existing_releases = self.db.list_releases(product_id=product_id)
             version = f"v{len(existing_releases) + 1}"
 

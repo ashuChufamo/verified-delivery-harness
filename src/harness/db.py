@@ -199,14 +199,23 @@ class HarnessDB:
         virtual_now: str,
         model_gateway: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], bool]:
-        """Insert order if new; return (order_row, created_new)."""
+        """Insert order if new for run_id; supersede stale prior-run rows when order_id repeats across runs."""
         now = utc_now_iso()
         with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM orders WHERE order_id = ?", (order_id,)
             ).fetchone()
             if existing is not None:
-                return self._decode_order(existing), False
+                if str(existing["run_id"]) == str(run_id):
+                    return self._decode_order(existing), False
+                if kind == "new_product":
+                    conn.execute("DELETE FROM orders WHERE order_id = ? OR (product_id = ? AND run_id != ?)", (order_id, product_id, run_id))
+                    conn.execute("DELETE FROM releases WHERE product_id = ? AND run_id != ?", (product_id, run_id))
+                    conn.execute("DELETE FROM deliveries WHERE product_id = ? AND run_id != ?", (product_id, run_id))
+                    conn.execute("DELETE FROM business_idempotency WHERE product_id = ?", (product_id,))
+                    conn.execute("DELETE FROM ticket_policies WHERE product_id = ?", (product_id,))
+                else:
+                    conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
 
             conn.execute(
                 """
