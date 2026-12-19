@@ -231,7 +231,8 @@ async def run_relay_loop(
             except Exception as exc:
                 logger.warning("Relay poll error (%s): %r", type(exc).__name__, exc)
                 await client.aclose_poll()
-                await asyncio.sleep(0.05)
+                err_str = repr(exc)
+                await asyncio.sleep(10.0 if ("401" in err_str or "403" in err_str) else 0.2)
     finally:
         for t in list(in_flight):
             t.cancel()

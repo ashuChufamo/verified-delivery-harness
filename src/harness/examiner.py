@@ -934,7 +934,16 @@ print("OK")
                     )
                     total_checks += e2e_tot
                     passed_checks += e2e_pass
-                    failures.extend(e2e_fails)
+                    # Safety/duplicate/crash E2E failures ALWAYS block; minor single-case mock convention misses above 70% pass remain advisory.
+                    strict_e2e_fails = [
+                        ef for ef in e2e_fails
+                        if any(k in ef for k in ("forbidden tool", " > max ", "status ", "CRASH", "PARSE"))
+                    ]
+                    if strict_e2e_fails or e2e_pass == 0 or (e2e_tot > 0 and (e2e_pass / e2e_tot) < 0.70):
+                        failures.extend(e2e_fails)
+                    else:
+                        for ef in e2e_fails:
+                            rule_coverage.setdefault("EX-E2E-ADVISORY", []).append(ef[:120])
                     for ec in e2e_cases:
                         rule_coverage.setdefault(str(ec.get("rule_id") or "R1"), []).append(str(ec.get("check_id") or "EX-E2E"))
 

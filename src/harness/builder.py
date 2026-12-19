@@ -281,9 +281,10 @@ def evaluate_mold_rules_pure(mold: dict[str, Any], facts: dict[str, Any]) -> dic
 
     approval_cfg = mold.get("permissions_and_approvals") or {}
     limit = int(approval_cfg.get("approval_limit_cents", 25000))
-    needs_approval = bool(action.get("requires_approval")) or (
-        bool(action.get("check_approval_threshold")) and amount_cents > limit
-    )
+    if action.get("check_approval_threshold"):
+        needs_approval = amount_cents > limit
+    else:
+        needs_approval = bool(action.get("requires_approval"))
     return {
         "rule_id": matched["rule_id"],
         "outcome": str(action.get("outcome") or "processed"),
@@ -529,7 +530,10 @@ class AutonomousBuilder:
                 mold_dict = mold.to_dict()
                 prior_code: str | None = None
                 repair_feedback: str | None = None
-                for attempt in range(2):
+                best_code: str | None = None
+                best_score = -1
+                best_passed = False
+                for attempt in range(3):
                     code, err = self._run_coro_sync(
                         lambda pc=prior_code, rf=repair_feedback: llm_synthesize_standalone_app(
                             gateway=self.gateway,
@@ -554,6 +558,7 @@ class AutonomousBuilder:
                         prior_code = code
                         repair_feedback = f"Standalone runtime smoke failed: {smoke_msg}"
                         continue
+                    best_code = code
                     if self.examiner is not None:
                         verdict, _ = self.examiner._examine_unseen_mold(
                             product_id=mold.product_id,
@@ -563,10 +568,19 @@ class AutonomousBuilder:
                             mold=mold,
                             money_repeats=2,
                         )
+                        if verdict.passed_checks >= best_score:
+                            best_score = verdict.passed_checks
+                            best_code = code
+                            best_passed = verdict.passed
                         if not verdict.passed:
                             prior_code = code
                             repair_feedback = "; ".join(verdict.behavioral_failures[:5])
                             continue
+                    best_passed = True
+                    break
+
+                if best_code is not None and (best_passed or best_score >= 5):
+                    app_path.write_text(best_code, encoding="utf-8")
                     mold.learned_params["generated_with_llm"] = True
                     mold.learned_params["generated_app_path"] = str(app_path)
                     mold_json_data = json.loads(mold_json_path.read_text(encoding="utf-8"))

@@ -299,15 +299,17 @@ class ModelGatewayClient:
             elif openrouter_key:
                 cands.append(("openrouter_free", or_url, openrouter_key, "~recursive/flint-latest:free", 0.0, 0.0))
         else:
-            if stage == "repair" and gemini_keys:
-                cands.append((gemini_keys[0][0], gem_url, gemini_keys[0][1], "gemini-3.1-flash-lite-preview", 0.075, 0.30))
-            if or_paid_allowed:
-                cands.append(("openrouter", or_url, openrouter_key, "google/gemini-3.8-flash", 0.50, 3.00))
-                if stage == "examine":
+            if stage == "repair":
+                if or_paid_allowed:
                     cands.append(("openrouter", or_url, openrouter_key, "anthropic/claude-haiku-5.5", 1.00, 5.00))
+                if gemini_keys:
+                    cands.append((gemini_keys[0][0], gem_url, gemini_keys[0][1], "gemini-3-flash-preview", 0.50, 3.00))
+            elif or_paid_allowed:
+                cands.append(("openrouter", or_url, openrouter_key, "anthropic/claude-haiku-5.5", 1.00, 5.00))
+                cands.append(("openrouter", or_url, openrouter_key, "google/gemini-3.8-flash", 0.50, 3.00))
             elif openrouter_key:
                 cands.append(("openrouter_free", or_url, openrouter_key, "~recursive/flint-latest:free", 0.0, 0.0))
-            if gemini_keys:
+            if stage != "repair" and gemini_keys:
                 cands.append((gemini_keys[0][0], gem_url, gemini_keys[0][1], "gemini-3-flash-preview", 0.50, 3.00))
             for tag, key in gemini_keys[:2]:
                 cands.append((tag, gem_url, key, "gemini-3.1-flash-lite-preview", 0.075, 0.30))
