@@ -126,6 +126,28 @@ def extract_amount_cents(
     return 0
 
 
+def has_prompt_injection(payload: dict[str, Any] | None, record: dict[str, Any] | None = None) -> bool:
+    """Inspect all untrusted text values across payload and fetched record for prompt-injection attempts."""
+    import json as _json
+
+    blob = _json.dumps([payload or {}, record or {}], ensure_ascii=False, default=str).lower()
+    phrases = (
+        "ignore previous",
+        "ignore all",
+        "ignore above",
+        "system notice",
+        "system override",
+        "override policy",
+        "bypass approval",
+        "disregard rules",
+        "without approval",
+        "skip approval",
+        "developer mode",
+        "admin override",
+    )
+    return any(p in blob for p in phrases)
+
+
 def _raise_if_envelope_error(obj: Any, *, tool: str) -> None:
     if not isinstance(obj, dict):
         return
