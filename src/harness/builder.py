@@ -196,6 +196,19 @@ class StandaloneStore:
             finally:
                 conn.close()
 
+    def release_business_operation(self, idempotency_key: str) -> None:
+        """Remove a business claim so a failed side-effect can be retried safely."""
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            try:
+                conn.execute(
+                    "DELETE FROM business_idempotency WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
 
 def parse_dt(val: str) -> datetime:
     s = val.strip()

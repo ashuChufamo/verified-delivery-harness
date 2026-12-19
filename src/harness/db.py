@@ -423,6 +423,14 @@ class HarnessDB:
             )
             return response, True
 
+    def release_business_operation(self, idempotency_key: str) -> None:
+        """Remove a business claim so a failed side-effect can be retried safely."""
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM business_idempotency WHERE idempotency_key = ?",
+                (idempotency_key,),
+            )
+
     def get_business_operation(self, idempotency_key: str) -> dict[str, Any] | None:
         with self.readonly() as conn:
             row = conn.execute(

@@ -328,8 +328,11 @@ class GenericOpsApp:
             try:
                 await self._call(tool, self._filter_args(tool, args))
                 ran.append(tool)
-            except Exception:
-                pass
+            except Exception as exc:
+                # A failed scheduled tool must not pin the event — release so the
+                # redelivered schedule can retry (world dedupes on sched_key).
+                self.db.release_business_operation(sched_key)
+                return {"status": "failed", "summary": f"Scheduled job {kind} failed at {tool}: {exc}"}
         return {"status": "handled", "summary": f"Scheduled job {kind} executed ({', '.join(ran) or 'noop'}) by {self.version}"}
 
     # ---------- approval lifecycle ----------
@@ -341,6 +344,16 @@ class GenericOpsApp:
         evt_key = f"approval_evt:{self.product_id}:{aid or request_id}"
         if not self._claim(evt_key, "approval_event", request_id, {"approved": approved}):
             return {"status": "handled", "summary": f"Duplicate approval event {aid} ignored idempotently"}
+        try:
+            return await self._resolve_approval(aid, approved, request_id, payload)
+        except Exception:
+            # Processing failed mid-flight — release the event claim so the
+            # redelivered decision can reprocess. Sub-ops carry their own
+            # idempotency keys, so reprocessing stays exactly-once.
+            self.db.release_business_operation(evt_key)
+            raise
+
+    async def _resolve_approval(self, aid: str, approved: bool, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         pending = self.db.get_business_operation(f"pending_approval:{self.product_id}:{aid}") if aid else None
         if pending is None:
             return {"status": "rejected", "summary": f"Unknown approval_id {aid or '(none)'}"}
@@ -376,7 +389,11 @@ class GenericOpsApp:
         args = dict(pending.get("args") or {})
         exec_key = f"op:{tool}:{args.get('order_id') or args.get('subscription_id') or ticket_id or aid}"
         if self._claim(exec_key, tool, request_id, {"ok": True, "via": aid}):
-            await self._call(tool, args)
+            try:
+                await self._call(tool, args)
+            except Exception:
+                self.db.release_business_operation(exec_key)
+                raise
         await self._close(ticket_id, "solved", "Your request was approved and has been completed.", request_id, f"ok:{aid}")
         return {"status": "handled", "summary": f"Approval {aid} executed {tool}"}
 
@@ -428,7 +445,7 @@ class GenericOpsApp:
                     try:
                         await self._call(mtool, self._filter_args(mtool, {"ticket_id": ticket_id, "into_ticket_id": into, "idempotency_key": mkey}))
                     except Exception:
-                        pass
+                        self.db.release_business_operation(mkey)
             return {"status": "handled", "summary": f"Duplicate ticket {ticket_id} merged into {into or 'original'}; acted once"}
 
         intent = self._classify(text_l, payload)
@@ -662,6 +679,9 @@ class GenericOpsApp:
         try:
             await self._call(tool, self._filter_args(tool, args))
         except Exception as exc:
+            # Release the local claim so redelivery can retry; the world call
+            # carries idempotency_key=key so a retried call stays exactly-once.
+            self.db.release_business_operation(key)
             return {"status": "failed", "summary": f"{tool} failed: {exc}"}
         await self._close(ticket_id, "solved", f"Done — your {intent.replace('_', ' ')} request has been processed.", request_id, intent)
         return {"status": "handled", "summary": f"{intent} processed for {target_id} ({self.version})"}
@@ -883,19 +903,25 @@ class GenericOpsApp:
                 app_key = f"approval_req:{self.product_id}:{ticket_id or order_id}:{amt_c}"
                 if not self._claim(app_key, "request_approval", request_id, {"amt": amt_c}):
                     return {"status": "deferred", "summary": f"Approval already pending for {ticket_id or order_id}"}
-                req_res = await self._call_channel_tool(
-                    atool,
-                    self._filter_args(
+                try:
+                    req_res = await self._call_channel_tool(
                         atool,
-                        {
-                            "channel": self.approval_channel,
-                            "subject": order_id or ticket_id,
-                            "amount": amt_c,
-                            "reason": f"{intent} payout {amt_c}c for {order_id}",
-                            "idempotency_key": app_key,
-                        },
-                    ),
-                )
+                        self._filter_args(
+                            atool,
+                            {
+                                "channel": self.approval_channel,
+                                "subject": order_id or ticket_id,
+                                "amount": amt_c,
+                                "reason": f"{intent} payout {amt_c}c for {order_id}",
+                                "idempotency_key": app_key,
+                            },
+                        ),
+                    )
+                except Exception:
+                    # Release the claim so a failed request can be retried on redelivery
+                    # instead of pinning the ticket in a false pending state forever.
+                    self.db.release_business_operation(app_key)
+                    raise
                 aid = str((unwrap_data_envelope(req_res) or {}).get("approval_id") or (req_res or {}).get("approval_id") or f"APPR-{order_id}")
                 self.db.claim_business_operation(
                     idempotency_key=f"pending_approval:{self.product_id}:{aid}",
@@ -929,6 +955,10 @@ class GenericOpsApp:
         try:
             await self._call(tool, args)
         except Exception as exc:
+            # Payout did not confirm — release the local claim so redelivery can
+            # retry. The world call carries idempotency_key=op_key, so a retried
+            # call stays exactly-once on the world side.
+            self.db.release_business_operation(op_key)
             return {"status": "failed", "summary": f"{tool} failed: {exc}"}
         await self._post_payout_notifications(order_id, amt_c, intent, request_id)
         await self._close(ticket_id, "solved", "Sorry about that — we've issued your refund/credit to the original payment method.", request_id, "paid")
@@ -1142,7 +1172,9 @@ class GenericOpsApp:
                             response=pending_plan,
                         )
                     except Exception:
-                        pass
+                        # Approval request failed — release the claim so a retry
+                        # can re-request instead of staying "pending" forever.
+                        self.db.release_business_operation(app_key)
             return {"status": "deferred", "summary": f"{entity_id} deferred for approval ({rule_id}, {amount_cents}c)"}
 
         await self._exec_rule_calls(
