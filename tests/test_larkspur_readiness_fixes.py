@@ -176,3 +176,54 @@ def test_validate_standalone_python_guards():
     )
     ok2, msg2 = validate_standalone_python(good)
     assert ok2, msg2
+
+
+def test_discovery_preserves_tools_on_brief_error_and_retries_tools_list(tmp_path):
+    from harness.discovery import DiscoveryEngine
+
+    async def _run() -> None:
+        eng = DiscoveryEngine(tmp_path / "conv", "pantry-test", "run-test-1")
+
+        async def _list_ok():
+            return [{"name": "kitchen_replace", "description": "Replace box", "inputSchema": {"properties": {}}}]
+
+        async def _brief_fail():
+            raise RuntimeError("view timed out")
+
+        async def _ask_noop(pid, q):
+            return ""
+
+        brief, _tr, mold = await eng.discover(
+            brief_fn=_brief_fail,
+            ask_fn=_ask_noop,
+            request_text="Automate box desk",
+            client_name="Pantry",
+            virtual_now="2026-12-19T09:00:00Z",
+            list_tools_fn=_list_ok,
+        )
+        assert brief["mode"] == "partial_brief_unavailable"
+        assert any(s.get("name") == "kitchen_replace" for s in mold.service_interfaces)
+
+        calls = {"n": 0}
+
+        async def _list_flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient 503")
+            return [{"name": "orders_get", "description": "Get order", "inputSchema": {"properties": {}}}]
+
+        async def _brief_ok():
+            return {"personas": [], "scenario": {"id": "pantry"}}
+
+        _, _tr2, mold2 = await eng.discover(
+            brief_fn=_brief_ok,
+            ask_fn=_ask_noop,
+            request_text="Automate box desk",
+            client_name="Pantry",
+            virtual_now="2026-12-19T09:00:00Z",
+            list_tools_fn=_list_flaky,
+        )
+        assert calls["n"] == 2
+        assert any(s.get("name") == "orders_get" for s in mold2.service_interfaces)
+
+    asyncio.run(_run())

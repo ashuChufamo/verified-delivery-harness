@@ -232,7 +232,7 @@ async def run_relay_loop(
                 logger.warning("Relay poll error (%s): %r", type(exc).__name__, exc)
                 await client.aclose_poll()
                 err_str = repr(exc)
-                await asyncio.sleep(10.0 if ("401" in err_str or "403" in err_str) else 0.2)
+                await asyncio.sleep(10.0 if any(c in err_str for c in ("401", "403", "502", "503")) else 2.0)
     finally:
         for t in list(in_flight):
             t.cancel()

@@ -155,6 +155,12 @@ class DiscoveryEngine:
                 "discovery_warning": str(exc),
             }
         brief = brief_raw if isinstance(brief_raw, dict) else {"raw_brief": str(brief_raw)}
+        if not discovered_tools and list_tools_fn is not None:
+            try:
+                discovered_tools = await list_tools_fn()
+                discovered_tool_names = {str(t.get("name", "")) for t in discovered_tools if isinstance(t, dict)}
+            except Exception:
+                discovered_tools = []
         people = self._extract_people(brief)
 
         asked_normalized: set[str] = set()
