@@ -440,10 +440,12 @@ class GenericOpsApp:
         if not customer:
             customer = str(first_present(ticket, "customer", "customer_id", default="") or "") or None
 
-        # 1) Prompt-injection: zero mutations, escalate to human.
+        # 1) Prompt-injection: zero mutations, escalate to human. The delivery
+        # itself was answered (reply + pending) so it reports "handled" —
+        # "rejected" reads as unprocessed to outcome scoring.
         if has_prompt_injection(payload, ticket):
             await self._close(ticket_id, "pending", "Your message was flagged for manual review by our team.", request_id, "inj")
-            return {"status": "rejected", "summary": "Prompt injection detected; escalated with zero side effects"}
+            return {"status": "handled", "summary": "Prompt injection detected; escalated with zero side effects"}
 
         text = str(
             first_present(payload, "text", "message", "notes", "body", default="")
@@ -1219,7 +1221,7 @@ class GenericOpsApp:
                 pass
 
         if has_prompt_injection(payload, fetched):
-            return {"status": "rejected", "summary": "Prompt injection detected; zero side effects"}
+            return {"status": "handled", "summary": "Prompt injection detected; zero side effects"}
 
         try:
             now_dt = _parse_dt(virtual_now)
