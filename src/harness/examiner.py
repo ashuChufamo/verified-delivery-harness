@@ -948,6 +948,9 @@ print("OK")
             if isinstance(t, dict) and t.get("name")
         }
 
+        def _stem(tok: str) -> str:
+            return tok[:-1] if tok.endswith("s") and len(tok) > 3 else tok
+
         def _real(n: str) -> str:
             if n in names:
                 return n
@@ -959,7 +962,20 @@ print("OK")
                 return min(sup, key=len)
             tok = n.split("_")[0]
             same = [r for r in names if r.split("_")[0] == tok]
-            return same[0] if len(same) == 1 else n
+            if len(same) == 1:
+                return same[0]
+            # Stemmed token-subset match: invented names like
+            # "kitchen_get_order" (domain prefix + verb + noun) map to the real
+            # "orders_get" when all non-prefix tokens align.
+            tail = {_stem(t) for t in n.split("_")[1:]}
+            if tail:
+                cands = [
+                    r for r in names
+                    if tail <= {_stem(t) for t in r.split("_")}
+                ]
+                if cands:
+                    return min(cands, key=lambda r: len(r.split("_")))
+            return n
 
         limit = int((mold_dict.get("permissions_and_approvals") or {}).get("approval_limit_cents") or 25000)
         whole_re = re.compile(r"\b(whole|entire|all of|everything|every item|full box|whole box|entire box)\b")

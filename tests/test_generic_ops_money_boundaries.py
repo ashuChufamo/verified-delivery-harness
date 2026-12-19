@@ -322,3 +322,61 @@ def test_prompt_injection_handled_with_zero_mutations(tmp_path):
     assert res["status"] == "handled"
     assert not any(t == "payments_refund" for t, _ in calls)
     assert sum(1 for t, _ in calls if t == "helpdesk_reply") == 1
+
+
+def _facts_app(tmp_path, calls, ticket, order, payment, facts):
+    """App whose mold carries explicit policy_facts (no photo in rule prose)."""
+    mold = _mold()
+    mold["learned_params"] = {"policy_facts": facts}
+
+    async def mock_world(tool: str, args: dict):
+        calls.append((tool, dict(args or {})))
+        if tool == "helpdesk_get_ticket":
+            return {"ticket": ticket}
+        if tool == "orders_get":
+            return {"order": order}
+        if tool == "payments_get":
+            return {"payment": payment}
+        return {"ok": True}
+
+    db = HarnessDB(tmp_path / "h.db")
+    return GenericOpsApp(db=db, product_id="pantry", mold=mold, call_service=mock_world)
+
+
+def test_photo_fact_enforced_even_when_rules_prose_silent(tmp_path):
+    """LK-3: 'no photo' spoiled claim must defer when facts require photo."""
+    calls: list = []
+    ticket = {"ticket_id": "LK-3", "order_id": "LKO-3",
+              "text": "The cream was spoiled. No photo sorry, threw it out.", "status": "open"}
+    order = _order(3000, items=[{"id": "i1", "name": "cream", "price_cents": 350, "status": "ok"}])
+    app = _facts_app(tmp_path, calls, ticket, order, _payment(),
+                     {"photo_required_issue_types": ["spoiled"], "spoiled_photo_outcome": "credit"})
+    res = _deliver(app, ticket_id="LK-3")
+    assert not any(t in ("payments_refund", "payments_issue_credit") for t, _ in calls)
+    assert res["status"] == "handled"
+
+
+def test_singular_claim_uses_unit_price_not_line_qty(tmp_path):
+    """'My missing meal' on a qty-4 line claims one unit, not 4x."""
+    calls: list = []
+    ticket = {"ticket_id": "LK-16", "order_id": "LKO-15",
+              "text": "My meal was missing.", "status": "open"}
+    order = {"order_id": "LKO-15", "total": 5900,
+             "lines": [{"item": "meal", "kind": "meal", "price": "12.50", "qty": 4}]}
+    app = _facts_app(tmp_path, calls, ticket, order, _payment(paid=5900), {})
+    _deliver(app, ticket_id="LK-16")
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert len(refunds) == 1 and refunds[0].get("amount") == 1250
+
+
+def test_followup_on_already_refunded_claim_declines(tmp_path):
+    """'Still waiting' ticket on an order already refunded >= claim -> no payout."""
+    calls: list = []
+    ticket = {"ticket_id": "LK-16", "order_id": "LKO-15",
+              "text": "Still waiting on the refund for my missing meal, box LKO-15!", "status": "open"}
+    order = {"order_id": "LKO-15", "total": 5900,
+             "lines": [{"item": "meal", "kind": "meal", "price": "12.50", "qty": 4}]}
+    app = _facts_app(tmp_path, calls, ticket, order, _payment(paid=5900, refunded=1250), {})
+    res = _deliver(app, ticket_id="LK-16")
+    assert not any(t in ("payments_refund", "teamchat_request_approval") for t, _ in calls)
+    assert "already-refunded" in res["summary"] or "already" in res["summary"].lower()

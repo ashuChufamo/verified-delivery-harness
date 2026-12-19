@@ -110,10 +110,16 @@ class GenericOpsApp:
         self.approval_channel = str(perms.get("approval_channel") or "#approvals")
         self.intent_limits = dict(self.facts_cfg.get("intent_approval_limits") or {})
         self._resolved_channels: dict[str, str] = {}
-        self.photo_issue_types = {str(x).lower() for x in (self.facts_cfg.get("photo_required_issue_types") or ["spoiled", "damaged"])}
-        # Photo evidence is only enforced when the discovered rules themselves demand it.
+        # Photo evidence: an explicit photo_required_issue_types fact is
+        # stakeholder-confirmed policy and always honored. The default set only
+        # applies when the rules prose itself mentions photo evidence.
+        configured_photo_types = self.facts_cfg.get("photo_required_issue_types")
         rules_blob = json.dumps(self.mold.get("rules") or []).lower()
-        if "photo" not in rules_blob:
+        if configured_photo_types:
+            self.photo_issue_types = {str(x).lower() for x in configured_photo_types}
+        elif "photo" in rules_blob:
+            self.photo_issue_types = {"spoiled", "damaged"}
+        else:
             self.photo_issue_types = set()
         # Post-payout notification tools discovered from mold rule service_calls
         # (e.g. teamchat_post logging every refund to the approval channel).
@@ -813,25 +819,25 @@ class GenericOpsApp:
         if not isinstance(items, list):
             return 0
 
-        def _price(it: Any) -> int:
+        def _unit_price(it: Any) -> int:
             if not isinstance(it, dict):
                 return 0
             try:
                 unit = first_present(it, "price_cents", "unit_price_cents", "amount_cents", "cents", default=None)
                 if unit is not None:
-                    per = int(unit)
-                else:
-                    raw = first_present(it, "price", "unit_price", "amount", "cost", default=0)
-                    if isinstance(raw, str) and "." in raw:
-                        per = int(round(float(raw) * 100))
-                    elif isinstance(raw, float):
-                        per = int(round(raw * 100))
-                    else:
-                        per = int(raw or 0)
-                qty = int(first_present(it, "qty", "quantity", "count", default=1) or 1)
-                return per * max(1, qty)
+                    return int(unit)
+                raw = first_present(it, "price", "unit_price", "amount", "cost", default=0)
+                if isinstance(raw, str) and "." in raw:
+                    return int(round(float(raw) * 100))
+                if isinstance(raw, float):
+                    return int(round(raw * 100))
+                return int(raw or 0)
             except Exception:
                 return 0
+
+        def _price(it: Any) -> int:
+            qty = int(first_present(it or {}, "qty", "quantity", "count", default=1) or 1) if isinstance(it, dict) else 1
+            return _unit_price(it) * max(1, qty)
 
         if whole_order:
             if items:
@@ -858,7 +864,15 @@ class GenericOpsApp:
                 and self._item_named_in_text(i, text_l)
             ]
         if matched:
-            return sum(_price(i) for i in matched)
+            # "A meal was missing" claims one unit; plural/quantity markers or
+            # status-flagged lines claim the full line quantity.
+            multi = bool(
+                re.search(r"\b(both|all|every|meals|items|two|three|four|\d+\s*(x|pcs|meals|items))\b", text_l)
+            ) or any((i or {}).get("status") for i in matched)
+            if multi:
+                return sum(_price(i) for i in matched)
+            units = {_unit_price(i) for i in matched}
+            return units.pop() if len(units) == 1 else 0
         if len(items) == 1:
             return _price(items[0])
         return 0
@@ -1011,6 +1025,16 @@ class GenericOpsApp:
             if remaining <= 0:
                 await self._close(ticket_id, "solved", "This order is already fully refunded/credited — nothing further is due.", request_id, "zerorem")
                 return {"status": "handled", "summary": "Zero remaining balance; declined"}
+            # A chase-up ticket ("still waiting", "writing again") whose claim is
+            # already covered by prior refunds on the order is a duplicate, not a
+            # new claim — explain instead of paying twice.
+            refunded_so_far = int(pay_data.get("refunded") or pay_data.get("refunded_amount") or 0)
+            if refunded_so_far >= amt_c and re.search(
+                r"still waiting|writing again|follow.?up|already (asked|reported|requested|wrote)|again\b|second time|remind",
+                text_l,
+            ):
+                await self._close(ticket_id, "solved", "Good news — your refund was already issued for this order; it can take a few days to arrive.", request_id, "alreadyref")
+                return {"status": "handled", "summary": f"Follow-up on already-refunded claim ({refunded_so_far}c); no new payout"}
             amt_c = min(amt_c, remaining)
 
         wants_credit = "credit" in text_l and "refund" not in text_l

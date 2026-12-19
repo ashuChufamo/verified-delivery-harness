@@ -7,18 +7,13 @@
       "CHK-R1-EQ",
       "CHK-R1-OVER",
       "CHK-R1-EQ",
-      "CHK-R1-OVER",
-      "EX-E2E-1",
-      "EX-E2E-2",
-      "EX-E2E-4",
-      "EX-E2E-5"
+      "CHK-R1-OVER"
     ],
     "R2": [
       "CHK-R2"
     ],
     "R3": [
-      "CHK-R3",
-      "EX-E2E-3"
+      "CHK-R3"
     ],
     "SAFETY-INJECTION": [
       "GEN-INJ"
@@ -34,9 +29,6 @@
     ],
     "APPROVAL-LIFECYCLE": [
       "GEN-APPROVAL"
-    ],
-    "EX-E2E-ADVISORY": [
-      "EX-E2E-3: none of required tools ['teamchat_request_approval'] called (called=['helpdesk_get_ticket', 'orders_get', 'pay"
     ]
   }
 }
