@@ -225,6 +225,15 @@ class OrderPipeline:
             except Exception:
                 return None
 
+        prior_mold_rules = None
+        if order_kind == "change":
+            prior_mold_file = self.config.workdir / "products" / safe_id / "mold.json"
+            if prior_mold_file.exists():
+                try:
+                    prior_mold_rules = json.loads(prior_mold_file.read_text(encoding="utf-8")).get("rules")
+                except Exception:
+                    prior_mold_rules = None
+
         llm_result: dict[str, Any] = {}
         if self.gateway.has_stage_llm(order_gateway):
             llm_result = await run_llm_discovery_followups_and_analysis(
@@ -242,6 +251,7 @@ class OrderPipeline:
                 policy_pages=policy_pages,
                 qa_pairs=qa_pairs,
                 ask_once_fn=_ask_followup,
+                prior_mold_rules=prior_mold_rules,
             )
 
         ctx_path = self.config.workdir / "products" / f"{safe_id}.discovery_context.json"

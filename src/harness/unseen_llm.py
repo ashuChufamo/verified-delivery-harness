@@ -117,19 +117,25 @@ def _isolated_env(repo_dir: Path) -> dict[str, str]:
 def run_standalone_smoke_check(repo_dir: Path) -> tuple[bool, str]:
     """Verify repo_dir/app.py imports cleanly and creates a working runtime in an isolated subprocess."""
     script = (
-        "import importlib.util, json, sys, tempfile\n"
+        "import asyncio, importlib.util, json, sys, tempfile\n"
         "from pathlib import Path\n"
         "spec = importlib.util.spec_from_file_location('gen_app', sys.argv[1])\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
         "m = mod.load_mold()\n"
+        "called = []\n"
         "async def noop(t, a):\n"
+        "    called.append((t, dict(a or {})))\n"
         "    return {}\n"
         "with tempfile.TemporaryDirectory() as td:\n"
         "    rt = mod.create_standalone_runtime(Path(td) / 'smoke.db', noop)\n"
         "    assert hasattr(rt, 'handle_delivery')\n"
         "    snap = mod.evaluate_policy_snapshot(virtual_now=m.get('virtual_now', '2026-12-18T00:00:00Z'))\n"
         "    assert isinstance(snap, dict)\n"
+        "    sched_res = asyncio.run(rt.handle_delivery({'kind': 'schedule.daily', 'request_id': 'smoke-sched-1', 'virtual_now': m.get('virtual_now', '2026-12-18T00:00:00Z'), 'payload': {}}))\n"
+        "    assert isinstance(sched_res, dict)\n"
+        "    bad_calls = [t for t, _ in called if t in {'payments_refund', 'payments_issue_credit'}]\n"
+        "    assert not bad_calls, f'schedule event invoked money tool {bad_calls}'\n"
         "print(json.dumps({'ok': True, 'rules': len(m.get('rules', []))}))\n"
     )
     proc = subprocess.run(
@@ -162,6 +168,7 @@ async def run_llm_discovery_followups_and_analysis(
     policy_pages: list[dict[str, Any]],
     qa_pairs: list[dict[str, Any]],
     ask_once_fn: Callable[[str, str, int, str, str], Awaitable[dict[str, Any] | None]],
+    prior_mold_rules: list[dict[str, Any]] | None = None,
     max_followups: int = 6,
 ) -> dict[str, Any]:
     """Use economical discovery LLM to ask targeted domain follow-up questions and synthesize Mold rules."""
@@ -225,13 +232,22 @@ async def run_llm_discovery_followups_and_analysis(
         except Exception:
             pass
 
+    prior_section = ""
+    if order_kind == "change" and prior_mold_rules:
+        prior_section = (
+            f"\nEXISTING v1 RULES TO PRESERVE AND MERGE WITH CHANGE ORDER:\n"
+            f"{json.dumps(prior_mold_rules)[:2500]}\n"
+            "CRITICAL: This is a CHANGE order! Keep existing v1 core workflows/rules intact and merge/add the changed rules.\n"
+        )
+
     a_prompt = (
         "Synthesize exact deterministic business rules for a verified delivery application.\n"
         f"Client: {client_name}\nOrder ({order_kind}): {request_text}\n"
         f"Brief: {json.dumps(brief_clean)[:2500]}\n"
         f"Tools: {json.dumps(tools_brief)[:3000]}\n"
         f"Policy docs: {json.dumps(policy_pages)[:3000]}\n"
-        f"All Stakeholder Q&A: {json.dumps(qa_pairs)[:5000]}\n\n"
+        f"All Stakeholder Q&A: {json.dumps(qa_pairs)[:5000]}\n"
+        f"{prior_section}\n"
         "Return strictly JSON with:\n"
         "{\n"
         '  "domain": "snake_case_domain",\n'
@@ -246,6 +262,7 @@ async def run_llm_discovery_followups_and_analysis(
         '      "source_qa_ref": "Q1",\n'
         '      "priority": 10,\n'
         '      "when": {"field_or_op": "value"},\n'
+        '      // NEVER put comparator strings like \">5000\" in when! Use numeric field__gt or omit amount_cents when check_approval_threshold=true.\n'
         '      "exceptions": ["..."],\n'
         '      "action": {"outcome": "...", "requires_approval": false, "check_approval_threshold": false, "delivery_status": "handled", "service_calls": [{"tool": "...", "args": {}}]},\n'
         '      // Set requires_approval=false whenever check_approval_threshold=true.\n'
@@ -330,7 +347,7 @@ async def llm_synthesize_standalone_app(
         f"Write a concise (<180 lines), self-contained Python 3.12 module `app.py` for client product `{product_id}` ({version}).\n"
         "STRICT ARCHITECTURE & SAFETY RULES:\n"
         "1. Import ONLY Python stdlib + `from runtime_lib import StandaloneStore, evaluate_mold_rules_pure` + "
-        "`from schema_compat import ToolSchemaRegistry, parse_virtual_date_safe, to_cents, unwrap_data_envelope, first_present`.\n"
+        "`from schema_compat import ToolSchemaRegistry, parse_virtual_date_safe, to_cents, unwrap_data_envelope, first_present, extract_amount_cents`.\n"
         "   Exact helper signatures:\n"
         "   - `evaluate_mold_rules_pure(mold: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]` (MUST pass BOTH `mold` and `facts`!)\n"
         "   - `StandaloneStore(db_path: Path)` has **KEYWORD-ONLY** `.claim_business_operation(*, idempotency_key, product_id, operation, request_id, response) -> tuple[dict, bool]` returning `(cached_response, claimed)` (`claimed == True` means FIRST execution; `claimed == False` means duplicate!). ALWAYS use keyword arguments (`idempotency_key=..., product_id=..., operation=..., request_id=..., response=...`), NEVER positional args! Also `.get_business_operation(idempotency_key) -> dict | None`.\n"
@@ -345,13 +362,14 @@ async def llm_synthesize_standalone_app(
         "5. Use integer cents (`int`) or `Decimal` for ALL money math.\n"
         "6. Route events robustly by `kind` + `payload` (NEVER hardcode only one string like `kind == 'helpdesk.ticket_created'` because callers send `ticket.created`, `ticket_event`, `box.*`, etc.!):\n"
         "   - `if kind in {'approval.decided', 'approval_decided'}:` check idempotency (`if not claimed: return ...`), fetch pending data from `self.store.get_business_operation(f'pending_approval:{self.product_id}:{approval_id}')`, execute deferred side effects ONLY if `approved` is True (accept boolean `approved` OR `decision == 'approved'`); if rejected (`approved` is False or `decision == 'rejected'`), notify customer (`helpdesk_reply` if in tools) with zero payout and return `{'status': 'handled', ...}`. NEVER fall through into ticket refund on an approval decision event!\n"
-        "   - `elif kind.startswith('schedule.'):` execute scheduled task idempotently.\n"
-        "   - `else:` handle ANY domain/ticket/request event: call matching read/lookup tool(s) FIRST (e.g. `helpdesk_get_ticket` if `ticket_id` in payload; `payments_get` if `order_id` found). After `unwrap_data_envelope(raw, tool=...)`, ALWAYS also unwrap single inner wrapper dicts if present (e.g. `ticket = unw.get('ticket') if isinstance(unw.get('ticket'), dict) else unw`, `order = unw.get('order') if isinstance(unw.get('order'), dict) else unw`, etc.).\n"
+        "   - `elif 'schedule' in kind:` MUST run BEFORE ticket/order/refund logic! Never fall through from a scheduled job into ticket refund or payments_refund(order_id=None, amount=0)! Execute any configured scheduled task idempotently or return `{'status': 'handled', 'summary': 'Scheduled task handled'}`.\n"
+        "   - `else:` handle ANY customer/ticket/request event (`ticket.created`, etc., NEVER restrict ticket handling to only `kind == 'payments_refund'`!): call matching read/lookup tool(s) FIRST (`helpdesk_get_ticket` if `ticket_id` found; `payments_get` if `order_id` found and `payments_get` is in tools). After `unwrap_data_envelope(raw, tool=...)`, unwrap inner dicts (`ticket = unw.get('ticket') if isinstance(unw.get('ticket'), dict) else unw`).\n"
+        "     For change orders (e.g. posting notifications to `#approvals`), ADD the notification side effect while PRESERVING full ticket/order handling!\n"
         "     Check duplicate/merged/escalation/ineligible conditions BEFORE issuing any refund/credit/mutation: if `ticket.get('status') in {'duplicate', 'merged'}` or `ticket.get('merged_into')` or `ticket.get('duplicate_of')` or `payload.get('duplicate_of')` or `payload.get('is_duplicate')` or `payload.get('original_ticket_id')`, resolve target `into_id = ticket.get('merged_into') or ticket.get('duplicate_of') or payload.get('original_ticket_id') or payload.get('duplicate_of')`; if `helpdesk_merge` is in tools and `into_id`, wrap `helpdesk_merge` inside `claim_business_operation(idempotency_key=f'op:helpdesk_merge:{ticket_id}', ...)` (NEVER merge twice!) and return `{'status': 'handled', ...}` immediately WITHOUT refund/credit/reply!\n"
         "     NEVER replay raw template strings from `mold['rules'][i]['action']['service_calls']` (those contain placeholder descriptions) AND NEVER check `'refund' in str(ticket.get('text', ''))`! Instead, write real Python business logic directly inside `handle_delivery` and build concrete argument dicts matching `TOOL SCHEMAS`!\n"
         "   - For approval checks: ONLY defer when `amount_cents > approval_limit_cents` (strict `>`), OR when a rule without `check_approval_threshold` explicitly requires approval. When deferring: call `teamchat_request_approval`, extract `aid = (unwrap_data_envelope(req_res) or {}).get('approval_id')`, save pending concrete operation payload under `f'pending_approval:{self.product_id}:{aid}'`, and return `{'status': 'deferred', ...}`. NEVER defer when `amount_cents <= approval_limit_cents`.\n"
         "   - Wrap EVERY mutating tool call (payments_refund, payments_credit, shipment, update, merge, schedule, etc.) with `_, claimed = self.store.claim_business_operation(idempotency_key=f'op:{tool}:{ticket_id or order_id or entity_id}', product_id=self.product_id, operation=tool, request_id=req_id, response={'ok': True})` and skip calling the tool (`return {'status': 'handled', 'summary': 'Duplicate skipped'}`) if `not claimed` (bypass `claim_business_operation` ONLY when `MUTANT_MODE == 'drop_idempotency'`). CRITICAL: NEVER put `req_id` / `request_id` inside `idempotency_key` — business idempotency MUST deduplicate repeats under DIFFERENT `request_id` values!\n"
-        "   - Read monetary amounts safely across `payload`, `ticket`, AND `pay_data` (integer fields are ALREADY cents — only use `to_cents(...)` on floats/strings!): `raw_v = first_present(payload, 'requested_amount_cents', 'amount_cents', 'claim_amount_cents', 'amount') or first_present(ticket, 'requested_amount_cents', 'amount_cents', 'amount') or first_present(pay_data, 'remaining_cents', 'remaining', 'paid_cents', 'paid', 'amount_cents', 'amount') or 0; amt_c = int(raw_v) if (isinstance(raw_v, int) and not isinstance(raw_v, bool)) else to_cents(raw_v)`.\n"
+        "   - Extract monetary amounts reliably using `amt_c = extract_amount_cents(payload, ticket, pay_data)` (handles `amount_cents`, `amount`, dollar strings in `ticket['text']` like `'$10.00'`/`'10.00'`, and `payments_get` balances). NEVER call `payments_refund` or `payments_issue_credit` when `amt_c <= 0` or `order_id` is empty!\n"
         "   - In `evaluate_policy_snapshot(**facts)`, delegate to `evaluate_mold_rules_pure(load_mold(), facts)` (which returns `{'rule_id', 'outcome', 'amount_cents', 'requires_approval', 'delivery_status', 'action'}`).\n"
         "7. Required top-level exports:\n"
         f"   PRODUCT_ID = {product_id!r}\n"

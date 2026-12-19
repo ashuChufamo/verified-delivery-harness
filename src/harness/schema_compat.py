@@ -53,6 +53,79 @@ def first_present(obj: dict[str, Any] | None, *keys: str, default: Any = None) -
     return default
 
 
+def extract_amount_cents(
+    payload: dict[str, Any] | None,
+    record: dict[str, Any] | None = None,
+    pay_data: dict[str, Any] | None = None,
+) -> int:
+    """Safely extract minor-unit (cents) amount from payload, fetched record, prose text, or payment record."""
+    import re as _re
+
+    def _to_minor(val: Any, *, key_name: str = "") -> int:
+        if val is None or isinstance(val, bool):
+            return 0
+        if isinstance(val, int):
+            if val <= 0:
+                return 0
+            return val
+        if isinstance(val, (float, Decimal)):
+            return max(0, to_cents(val))
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return 0
+            m = _re.search(r"\$?\s*(\d+(?:\.\d{1,2})?)", s)
+            if not m:
+                return 0
+            num_s = m.group(1)
+            if "." in num_s or "$" in s or "cents" not in key_name:
+                return max(0, to_cents(num_s))
+            return max(0, int(num_s))
+        return 0
+
+    amt_keys = (
+        "requested_amount_cents",
+        "refund_amount_cents",
+        "amount_cents",
+        "claim_amount_cents",
+        "requested_amount",
+        "refund_amount",
+        "amount",
+        "total_cents",
+        "total",
+    )
+    for src in (payload, record):
+        if not isinstance(src, dict):
+            continue
+        for k in amt_keys:
+            if k in src:
+                c = _to_minor(src.get(k), key_name=k)
+                if c > 0:
+                    return c
+
+    for src in (payload, record):
+        if not isinstance(src, dict):
+            continue
+        for tk in ("text", "message", "notes", "reason", "description"):
+            raw_txt = str(src.get(tk) or "")
+            if not raw_txt:
+                continue
+            for pat in (r"\$\s*(\d+(?:\.\d{1,2})?)", r"(?<![A-Za-z0-9-])(\d+\.\d{2})\b"):
+                m = _re.search(pat, raw_txt)
+                if m:
+                    c = to_cents(m.group(1))
+                    if c > 0:
+                        return c
+
+    if isinstance(pay_data, dict):
+        for k in ("remaining_cents", "remaining", "refundable_cents", "paid_cents", "paid", "amount_cents", "amount"):
+            if k in pay_data:
+                c = _to_minor(pay_data.get(k), key_name=k)
+                if c > 0:
+                    return c
+    return 0
+
+
 def _raise_if_envelope_error(obj: Any, *, tool: str) -> None:
     if not isinstance(obj, dict):
         return

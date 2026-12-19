@@ -613,12 +613,36 @@ class DiscoveryEngine:
             return "brief", f"{self.conv_rel_path}#brief"
 
         if brief_rules:
+            op_map = {">=": "gte", "<=": "lte", "!=": "ne", ">": "gt", "<": "lt"}
             for idx, raw_r in enumerate(brief_rules, 1):
                 src_p = str(raw_r.get("source_stakeholder") or (people[0]["person_id"] if people else "brief"))
                 src_ref = next(
                     (t.conversation_ref for t in transcript if t.person_id == src_p),
                     f"{self.conv_rel_path}#brief",
                 )
+                raw_action = dict(raw_r.get("action", {}))
+                check_thr = bool(raw_action.get("check_approval_threshold"))
+                if check_thr:
+                    raw_action["requires_approval"] = False
+                raw_when = dict(raw_r.get("when", {}))
+                norm_when: dict[str, Any] = {}
+                for wk, wv in raw_when.items():
+                    if check_thr and wk.split("__", 1)[0] == "amount_cents":
+                        continue
+                    if isinstance(wv, str) and "__" not in wk:
+                        ws = wv.strip()
+                        matched_op = next((op for sym, op in op_map.items() if ws.startswith(sym)), None)
+                        if matched_op:
+                            num_part = ws[len(next(sym for sym in op_map if ws.startswith(sym))):].strip()
+                            try:
+                                val_n: Any = int(num_part) if "." not in num_part else float(num_part)
+                                norm_when[f"{wk}__{matched_op}"] = val_n
+                                continue
+                            except ValueError:
+                                pass
+                    norm_when[wk] = wv
+                if check_thr and not norm_when:
+                    norm_when = {"ticket_id__ne": ""}
                 rules.append(
                     MoldRule(
                         rule_id=str(raw_r["rule_id"]),
@@ -634,8 +658,8 @@ class DiscoveryEngine:
                         applicable_policy_version=policy_version,
                         check_id=f"CHK-{raw_r['rule_id']}",
                         priority=int(raw_r.get("priority", idx * 10)),
-                        when=dict(raw_r.get("when", {})),
-                        action=dict(raw_r.get("action", {})),
+                        when=norm_when,
+                        action=raw_action,
                     )
                 )
         elif domain == "returns_and_refunds":
