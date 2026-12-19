@@ -347,7 +347,7 @@ class OrderPipeline:
             src_root = Path(__file__).resolve().parents[1]
             is_friday = self._is_friday_scenario(client_name, order)
 
-            max_repairs = 1 if self.broken_mutant_override else 2
+            max_repairs = 1 if (self.broken_mutant_override or mold.domain != "returns_and_refunds") else 2
             verdict = None
             commit_rec = None
 

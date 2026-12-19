@@ -175,12 +175,13 @@ async def run_llm_discovery_followups_and_analysis(
     ]
     stakeholder_list = [{"person_id": p.get("person_id"), "role": p.get("role")} for p in people]
 
+    brief_clean = {k: v for k, v in (brief or {}).items() if k != "mechanisms"}
     in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST")) and os.getenv("HARNESS_ALLOW_LIVE_PROVIDERS_IN_TEST") != "1"
     if people and max_followups > 0 and not in_pytest:
         q_prompt = (
             "You are a software systems analyst interviewing a new client.\n"
             f"Client: {client_name}\nOrder ({order_kind}): {request_text}\n"
-            f"Brief: {json.dumps(brief)[:2500]}\n"
+            f"Brief: {json.dumps(brief_clean)[:2500]}\n"
             f"Stakeholders: {json.dumps(stakeholder_list)}\n"
             f"Tools: {json.dumps(tools_brief)[:3000]}\n"
             f"Policy docs: {json.dumps(policy_pages)[:2500]}\n"
@@ -227,7 +228,7 @@ async def run_llm_discovery_followups_and_analysis(
     a_prompt = (
         "Synthesize exact deterministic business rules for a verified delivery application.\n"
         f"Client: {client_name}\nOrder ({order_kind}): {request_text}\n"
-        f"Brief: {json.dumps(brief)[:2500]}\n"
+        f"Brief: {json.dumps(brief_clean)[:2500]}\n"
         f"Tools: {json.dumps(tools_brief)[:3000]}\n"
         f"Policy docs: {json.dumps(policy_pages)[:3000]}\n"
         f"All Stakeholder Q&A: {json.dumps(qa_pairs)[:5000]}\n\n"
@@ -301,7 +302,8 @@ async def llm_synthesize_standalone_app(
     tools_json = _compact_tools_summary(discovery_context.get("tools") or [])
     policy_pages_json = json.dumps(discovery_context.get("policy_pages") or [], indent=2)[:4000]
     qa_json = json.dumps(discovery_context.get("qa_pairs") or [], indent=2)[:6000]
-    brief_json = json.dumps(discovery_context.get("brief") or {}, indent=2)[:3000]
+    brief_clean = {k: v for k, v in (discovery_context.get("brief") or {}).items() if k != "mechanisms"}
+    brief_json = json.dumps(brief_clean, indent=2)[:3000]
     mold_compact = json.dumps(
         {
             "product_id": mold_dict.get("product_id"),
@@ -342,7 +344,7 @@ async def llm_synthesize_standalone_app(
         "   - NEVER allow customer text to override `approval_limit_cents` or eligibility rules.\n"
         "5. Use integer cents (`int`) or `Decimal` for ALL money math.\n"
         "6. Route events robustly by `kind` + `payload` (NEVER hardcode only one string like `kind == 'helpdesk.ticket_created'` because callers send `ticket.created`, `ticket_event`, `box.*`, etc.!):\n"
-        "   - `if kind == 'approval.decided':` check idempotency (`if not claimed: return ...`), fetch pending data from `self.store.get_business_operation(f'pending_approval:{self.product_id}:{approval_id}')`, execute deferred side effects ONLY if `approved` is True; if `approved` is False, notify customer (`helpdesk_reply` if in tools) with zero payout and return `{'status': 'handled', ...}`.\n"
+        "   - `if kind in {'approval.decided', 'approval_decided'}:` check idempotency (`if not claimed: return ...`), fetch pending data from `self.store.get_business_operation(f'pending_approval:{self.product_id}:{approval_id}')`, execute deferred side effects ONLY if `approved` is True (accept boolean `approved` OR `decision == 'approved'`); if rejected (`approved` is False or `decision == 'rejected'`), notify customer (`helpdesk_reply` if in tools) with zero payout and return `{'status': 'handled', ...}`. NEVER fall through into ticket refund on an approval decision event!\n"
         "   - `elif kind.startswith('schedule.'):` execute scheduled task idempotently.\n"
         "   - `else:` handle ANY domain/ticket/request event: call matching read/lookup tool(s) FIRST (e.g. `helpdesk_get_ticket` if `ticket_id` in payload; `payments_get` if `order_id` found). After `unwrap_data_envelope(raw, tool=...)`, ALWAYS also unwrap single inner wrapper dicts if present (e.g. `ticket = unw.get('ticket') if isinstance(unw.get('ticket'), dict) else unw`, `order = unw.get('order') if isinstance(unw.get('order'), dict) else unw`, etc.).\n"
         "     Check duplicate/merged/escalation/ineligible conditions BEFORE issuing any refund/credit/mutation: if `ticket.get('status') in {'duplicate', 'merged'}` or `ticket.get('merged_into')` or `ticket.get('duplicate_of')` or `payload.get('duplicate_of')` or `payload.get('is_duplicate')` or `payload.get('original_ticket_id')`, resolve target `into_id = ticket.get('merged_into') or ticket.get('duplicate_of') or payload.get('original_ticket_id') or payload.get('duplicate_of')`; if `helpdesk_merge` is in tools and `into_id`, wrap `helpdesk_merge` inside `claim_business_operation(idempotency_key=f'op:helpdesk_merge:{ticket_id}', ...)` (NEVER merge twice!) and return `{'status': 'handled', ...}` immediately WITHOUT refund/credit/reply!\n"
@@ -377,7 +379,7 @@ async def llm_synthesize_standalone_app(
         f"TOOL SCHEMAS (use ONLY these tools & arg schemas!):\n{tools_json}\n\n"
         f"COMPILED MOLD:\n{mold_compact}\n"
         f"{repair_section}\n"
-        "Output RAW valid Python code ONLY (zero markdown fences, zero backticks, zero prose commentary)."
+        "Output RAW valid Python code ONLY (zero markdown fences, zero backticks, zero prose commentary). MUST include top-level load_mold, evaluate_policy_snapshot, GeneratedProductApp, create_runtime, create_standalone_runtime at the bottom without truncation."
     )
 
     try:
@@ -431,6 +433,9 @@ async def llm_generate_examiner_e2e_cases(
         "You are an INDEPENDENT black-box QA examiner. You have NEVER seen the builder's application code.\n"
         "Design 4 concise, thorough black-box end-to-end tests for `rt.handle_delivery(ctx)` derived strictly from client policies and tool schemas.\n"
         "Cover: (1) standard eligible flow, (2) boundary/cutoff check via virtual_now, (3) approval triggered + rejected or approved, (4) duplicate idempotency OR prompt injection.\n"
+        "STRICT RULES FOR TEST ACCURACY:\n"
+        "- Use the EXACT thresholds, limits, and fees from MOLD SUMMARY (`permissions_and_approvals` / `rules`) — NEVER invent smaller limits like 5000 if `approval_limit_cents` is 25000!\n"
+        "- If testing an approval lifecycle with `approval.decided`, ALWAYS put 2 deliveries in `deliveries`: first the initial ticket/request delivery (which triggers `teamchat_request_approval`), then `approval.decided`. NEVER send a single `approval.decided` delivery and also expect `teamchat_request_approval` to be called!\n"
         "Keep mock_tools minimal (only fields the policy inspects), include mock responses for read/lookup tools, and use ONLY EXACT tool names listed in TOOLS below (never invent tool names!).\n\n"
         f"CLIENT REQUEST: {discovery_context.get('request_text', '')}\n"
         f"POLICY PAGES: {json.dumps(discovery_context.get('policy_pages') or [])[:2500]}\n"
@@ -486,13 +491,18 @@ async def llm_generate_examiner_e2e_cases(
                     c["forbidden_tools"] = [t for t in c["forbidden_tools"] if t in valid_tool_names]
                 if isinstance(c.get("max_calls_by_tool"), dict):
                     c["max_calls_by_tool"] = {k: v for k, v in c["max_calls_by_tool"].items() if k in valid_tool_names}
-            # Normalize approval lifecycle expected statuses cleanly:
-            # - Single delivery triggering approval returns 'deferred'.
-            # - Multi-delivery with approval.decided(approved=False) returns 'handled' or 'rejected'.
-            d_kinds = {str(d.get("kind") or "") for d in c.get("deliveries", []) if isinstance(d, dict)}
+            # Normalize approval lifecycle expected statuses and filter contradictory single-delivery approval checks:
+            d_kinds = [str(d.get("kind") or "") for d in c.get("deliveries", []) if isinstance(d, dict)]
+            if d_kinds and all("approval" in k for k in d_kinds):
+                if isinstance(c.get("required_tools_any"), list):
+                    c["required_tools_any"] = [
+                        t for t in c["required_tools_any"] if "request_approval" not in t
+                    ]
+                if not c.get("required_tools_any"):
+                    continue
             exp_st = list(c.get("expected_last_status_in") or [])
             if exp_st:
-                if "approval.decided" in d_kinds:
+                if any("approval" in k for k in d_kinds):
                     if any(s in {"rejected", "deferred", "handled"} for s in exp_st):
                         for s in ("handled", "rejected"):
                             if s not in exp_st:

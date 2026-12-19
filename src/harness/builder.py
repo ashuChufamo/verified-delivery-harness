@@ -533,7 +533,7 @@ class AutonomousBuilder:
                 best_code: str | None = None
                 best_score = -1
                 best_passed = False
-                for attempt in range(3):
+                for attempt in range(2):
                     code, err = self._run_coro_sync(
                         lambda pc=prior_code, rf=repair_feedback: llm_synthesize_standalone_app(
                             gateway=self.gateway,

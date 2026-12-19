@@ -300,10 +300,10 @@ class ModelGatewayClient:
                 cands.append(("openrouter_free", or_url, openrouter_key, "~recursive/flint-latest:free", 0.0, 0.0))
         else:
             if stage == "repair":
-                if or_paid_allowed:
-                    cands.append(("openrouter", or_url, openrouter_key, "anthropic/claude-haiku-5.5", 1.00, 5.00))
                 if gemini_keys:
                     cands.append((gemini_keys[0][0], gem_url, gemini_keys[0][1], "gemini-3-flash-preview", 0.50, 3.00))
+                if or_paid_allowed:
+                    cands.append(("openrouter", or_url, openrouter_key, "anthropic/claude-haiku-5.5", 1.00, 5.00))
             elif or_paid_allowed:
                 cands.append(("openrouter", or_url, openrouter_key, "anthropic/claude-haiku-5.5", 1.00, 5.00))
                 cands.append(("openrouter", or_url, openrouter_key, "google/gemini-3.8-flash", 0.50, 3.00))
@@ -361,7 +361,7 @@ class ModelGatewayClient:
 
         self.budget_guard.ensure_active(run_id)
         last_err = "unknown"
-        async with httpx.AsyncClient(timeout=min(timeout_seconds, 22.0)) as client:
+        async with httpx.AsyncClient(timeout=min(timeout_seconds, 45.0)) as client:
             for provider_tag, base_url, prov_key, model_id, in_rate, out_rate in candidates:
                 started = time.perf_counter()
                 try:
@@ -378,9 +378,13 @@ class ModelGatewayClient:
                             "max_tokens": max_tokens,
                         },
                     )
-                    if resp.status_code in {402, 429}:
+                    if resp.status_code == 402:
+                        self._provider_cooldown_until[provider_tag] = time.time() + 3600.0
+                        last_err = f"{provider_tag} HTTP 402"
+                        continue
+                    if resp.status_code == 429:
                         self.trigger_cooldown(provider_tag)
-                        last_err = f"{provider_tag} HTTP {resp.status_code}"
+                        last_err = f"{provider_tag} HTTP 429"
                         continue
                     if resp.status_code >= 400:
                         last_err = f"{provider_tag}/{model_id} HTTP {resp.status_code}: {resp.text[:160]}"
