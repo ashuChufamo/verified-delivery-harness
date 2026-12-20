@@ -87,4 +87,4 @@ From `evidence/cost_reconciliation.json` (generated, `--check` passes, stage/mod
 
 ## 10. How the trust matrix distinguishes verified from unverified
 
-`CLAIMS.md` matrix: each capability row = status (`Safe to rely on now` / `Appropriate with human supervision` / `Requires care` / `Requires improvement` / `Not verified`) + basis cell citing run evidence. `scripts/validate_claims.py` mechanically checks every cited path exists and every matrix row has status+basis (13 refs checked, verdict ok). Post-evaluation remediation is explicitly labeled *not live-verified*; run-8's 91/100 evidence is preserved untouched.
+`CLAIMS.md` matrix: each capability row = status (`Safe to rely on now` / `Appropriate with human supervision` / `Requires care` / `Requires improvement` / `Not verified`) + basis cell citing run evidence. `scripts/validate_claims.py` mechanically checks every cited path exists and every matrix row has status+basis (40 refs checked across `CLAIMS.md` + this sheet, verdict ok). Post-evaluation remediation is explicitly labeled *not live-verified*; run-8's 91/100 evidence is preserved untouched.
