@@ -807,13 +807,42 @@ class DiscoveryEngine:
 
         if brief_rules:
             op_map = {">=": "gte", "<=": "lte", "!=": "ne", ">": "gt", "<": "lt"}
+            # A model-synthesized rule is only "confirmed" when the attributed
+            # stakeholder's actual answer shares concrete terms with it —
+            # attribution alone (or model inference alone) is not confirmation.
+            answers_by_person: dict[str, str] = {}
+            for t in transcript:
+                answers_by_person[t.person_id] = (answers_by_person.get(t.person_id, "") + " " + (t.answer or "")).strip()
+
+            def _rule_status(src_p: str, raw_r: dict[str, Any]) -> str:
+                ans = answers_by_person.get(src_p, "")
+                if not ans:
+                    return "default"
+                rule_blob = " ".join(
+                    [
+                        str(raw_r.get("description") or ""),
+                        " ".join(str(p) for p in raw_r.get("preconditions", []) or []),
+                        str(raw_r.get("decision_logic") or ""),
+                    ]
+                ).lower()
+                rule_tokens = {t for t in re.split(r"[^a-z0-9]+", rule_blob) if len(t) >= 5}
+                ans_l = ans.lower()
+                shared = {t for t in rule_tokens if t in ans_l}
+                if len(shared) >= 2 or re.search(r"\d", rule_blob) and any(
+                    n in ans_l for n in re.findall(r"\d+(?:\.\d+)?", rule_blob)
+                ):
+                    return "confirmed"
+                return "inferred"
+
             for idx, raw_r in enumerate(brief_rules, 1):
                 src_p = str(raw_r.get("source_stakeholder") or (people[0]["person_id"] if people else "brief"))
                 src_ref = next(
                     (t.conversation_ref for t in transcript if t.person_id == src_p),
                     f"{self.conv_rel_path}#brief",
                 )
-                src_backed = any(t.person_id == src_p for t in transcript)
+                rule_status = _rule_status(src_p, raw_r)
+                src_backed = rule_status == "confirmed"
+                inferred_backed = rule_status == "inferred"
                 raw_action = dict(raw_r.get("action", {}))
                 check_thr = bool(raw_action.get("check_approval_threshold"))
                 if check_thr:
@@ -841,11 +870,17 @@ class DiscoveryEngine:
                     explicit_defaults.append({
                         "field": f"rule:{raw_r['rule_id']}",
                         "value": str(raw_r.get("description", ""))[:200],
-                        "status": "default",
-                        "provenance": "llm_synthesis",
+                        "status": "inferred" if inferred_backed else "default",
+                        "provenance": (
+                            "llm_synthesis+stakeholder_answer" if inferred_backed
+                            else "llm_synthesis"
+                        ),
                         "reason": (
-                            "DEFAULT: rule synthesized by model with no answer from its "
-                            "attributed stakeholder; unconfirmed"
+                            "INFERRED: model-composed rule attributed to a stakeholder "
+                            "whose answer does not literally contain its terms"
+                            if inferred_backed
+                            else "DEFAULT: rule synthesized by model with no answer from "
+                            "its attributed stakeholder; unconfirmed"
                         ),
                         "risk": (
                             "Synthesized policy may not match client intent; runtime "
@@ -863,7 +898,7 @@ class DiscoveryEngine:
                         exceptions=list(raw_r.get("exceptions", [])),
                         required_side_effects=list(raw_r.get("required_side_effects", [])),
                         reason=str(raw_r.get("reason", "Discovered from stakeholder conversation")),
-                        status="confirmed" if src_backed else "default",
+                        status=rule_status,
                         applicable_policy_version=policy_version,
                         check_id=f"CHK-{raw_r['rule_id']}",
                         priority=int(raw_r.get("priority", idx * 10)),
@@ -1036,7 +1071,7 @@ class DiscoveryEngine:
                     "id": r.rule_id,
                     "decision": r.decision_logic,
                     "reason": r.reason,
-                    "is_default": r.status == "default",
+                    "is_default": r.status != "confirmed",
                 }
                 for r in rules
             ],

@@ -18,7 +18,7 @@ class MoldRule:
     exceptions: list[str]
     required_side_effects: list[str]
     reason: str
-    status: Literal["confirmed", "default"]
+    status: Literal["confirmed", "inferred", "default"]
     applicable_policy_version: str
     check_id: str
     # Declarative structured fields enabling domain-independent execution & code synthesis
@@ -198,7 +198,7 @@ def validate_mold(mold: Mold) -> list[str]:
         seen_ids.add(r.rule_id)
         if not r.reason.strip():
             errors.append(f"Rule {r.rule_id} missing reason")
-        if r.status not in {"confirmed", "default"}:
+        if r.status not in {"confirmed", "inferred", "default"}:
             errors.append(f"Rule {r.rule_id} invalid status: {r.status}")
         if not r.check_id.strip():
             errors.append(f"Rule {r.rule_id} missing check_id")

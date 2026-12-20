@@ -64,3 +64,14 @@
 - **Transport**: availability depends on the tunnel (Pinggy expiry cost run `01a28e65` ~7 points; cloudflared proved stable across runs 6–8).
 - **Generalization**: two live domains only; blind-domain tests are local simulations (`tests/test_blind_generalization.py`), not Sim Hours-verified.
 - **Ledger vs Sim Hours cost**: our per-stage cost is metered in `ledger/`; Sim Hours' `cost` axis was `not measured` — the two must not be conflated.
+
+## Post-evaluation remediation (not live-verified)
+
+After the scored Run 8 (91/100) closed, the template engine was remediated for the three wrong outcomes — **without touching the deployed run-8 product** in `workdir/` (preserved as evidence). These fixes are regression-tested locally but were **never scored by Sim Hours** and must not be cited as live results:
+
+- **LK-10 class** — claim amounts now derive from verified affected-item prices; a customer's stated total never overrides item-level resolution. Singular claims with multiple priced candidates floor at the cheapest verified unit price instead of returning "undetermined" and falling through to the stated total. Approval no longer legitimizes an excessive amount — the amount is derived independently of the approval path.
+- **LK-11 class** — follow-up dedupe now distinguishes a *new incident* ("…again", an explicit new amount distinct from prior payouts) from a genuine duplicate delivery. Business idempotency is unchanged: the same order+operation+amount claim still executes exactly once.
+- **LK-14 class** — ticket text is segmented on conjunction/sentence boundaries into independent issues; each resolves its own item price, photo-gated segments are excluded when no photo is attached, and per-segment amounts are summed within the remaining-refund cap.
+- **Rule provenance** — mold rules now carry three statuses: `confirmed` (literal stakeholder support), `inferred` (attributed to an answering stakeholder but model-composed), and `default` (no stakeholder backing). A model inference alone is never recorded as confirmation.
+
+Evidence: `src/harness/products/generic_ops.py`, `src/harness/discovery.py`, `tests/test_generic_ops_money_boundaries.py` (5 new regression tests, 88/88 green locally).

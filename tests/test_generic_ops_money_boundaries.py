@@ -380,3 +380,102 @@ def test_followup_on_already_refunded_claim_declines(tmp_path):
     res = _deliver(app, ticket_id="LK-16")
     assert not any(t in ("payments_refund", "teamchat_request_approval") for t, _ in calls)
     assert "already-refunded" in res["summary"] or "already" in res["summary"].lower()
+
+
+def test_verified_item_price_beats_customer_stated_total(tmp_path):
+    """A customer-requested total never overrides verified item prices —
+    the refund is the affected item's price even when the stated figure is
+    larger (and approval would not make the excess correct)."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "Refund the whole box, 59.00 — a meal was missing.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "tagine", "kind": "meal", "price_cents": 1500, "status": "missing"},
+        {"id": "i2", "name": "pie", "kind": "meal", "price_cents": 1400, "status": "ok"},
+        {"id": "i3", "name": "bread", "kind": "bread", "price_cents": 3000, "status": "ok"},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1
+    assert refunds[0].get("amount") == 1500  # affected item, not 5900
+
+
+def test_new_incident_after_prior_refund_pays(tmp_path):
+    """'Missing AGAIN' is a genuinely new incident, not a duplicate — it pays."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The dessert was missing again in this box, refund 4.00.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "dessert", "price_cents": 400, "status": "missing"},
+        {"id": "i2", "name": "meal", "price_cents": 5500, "status": "ok"},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900, refunded=5500))
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 400
+
+
+def test_chase_up_on_prior_refund_still_deduped(tmp_path):
+    """Control for the above: 'still waiting' on a covered claim pays nothing."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "Still waiting for my 4.00 dessert refund, any update?",
+        "status": "open",
+    }
+    order = _order(5900, items=[{"id": "i1", "name": "dessert", "price_cents": 400, "status": "ok"}])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900, refunded=5500))
+    res = _deliver(app)
+    assert res["status"] == "handled"
+    assert not any(t == "payments_refund" for t, _ in calls)
+
+
+def test_multi_issue_ticket_pays_each_verified_item(tmp_path):
+    """Two independent issues in one ticket -> one payout covering both item prices."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The yoghurt was spoiled, photo attached. And the bread was missing.",
+        "status": "open",
+    }
+    order = _order(4500, items=[
+        {"id": "i1", "name": "yoghurt", "price_cents": 900, "status": "spoiled"},
+        {"id": "i2", "name": "bread", "price_cents": 700, "status": "missing"},
+        {"id": "i3", "name": "meal", "price_cents": 2900, "status": "ok"},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=4500), photo=True)
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 1600
+
+
+def test_multi_issue_ticket_pays_unproven_segment_only_after_photo(tmp_path):
+    """Mixed ticket without photo: verified non-evidence item pays; the
+    photo-required segment is asked for, not paid."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The yoghurt was spoiled. And the bread was missing.",
+        "status": "open",
+    }
+    order = _order(4500, items=[
+        {"id": "i1", "name": "yoghurt", "price_cents": 900, "status": "spoiled"},
+        {"id": "i2", "name": "bread", "price_cents": 700, "status": "missing"},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=4500), photo=True)
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 700
+    replies = [a.get("text", "") for t, a in calls if t == "helpdesk_reply"]
+    assert any("photo" in r for r in replies)

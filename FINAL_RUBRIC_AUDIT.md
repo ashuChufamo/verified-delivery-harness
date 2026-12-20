@@ -40,7 +40,7 @@ Remediation status against the second-round grading criticisms. Basis: local rep
 ## Known unresolved limitations
 
 1. Discovery `4/7` — hidden requirements 4/5/7 undisclosed; trigger-phrasing coverage incomplete.
-2. Three wrong outcomes (LK-10 whole-box, LK-11 dedupe false-positive, LK-14 multi-item) — diagnosed but not re-verified (attempt budget exhausted by design decision).
+2. Three wrong outcomes (LK-10 whole-box, LK-11 dedupe false-positive, LK-14 multi-item) — **post-evaluation remediation** landed in the template engine (`src/harness/products/generic_ops.py`: verified item-priced claim amounts, new-incident vs duplicate distinction, multi-issue segmentation with refund-cap enforcement) with regression tests in `tests/test_generic_ops_money_boundaries.py`. The deployed run-8 product in `workdir/` is preserved untouched; these fixes are **not live-verified** — never scored by Sim Hours.
 3. Run-1/2 product commits exist only in local archives + evidence mirrors.
 4. Product repos are not pushed to GitHub (bot token not configured); the harness repo carries mirrors in `evidence/`.
 5. Gate checks are synthetic mocks; only two domains have live verification.

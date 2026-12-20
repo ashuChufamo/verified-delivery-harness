@@ -872,14 +872,45 @@ class GenericOpsApp:
             if multi:
                 return sum(_price(i) for i in matched)
             units = {_unit_price(i) for i in matched}
-            return units.pop() if len(units) == 1 else 0
+            # Singular claim ("a meal") over lines with differing unit prices:
+            # pay the cheapest verified item price — a real item, not the
+            # customer's stated total.
+            return units.pop() if len(units) == 1 else (min(units) if units else 0)
         if len(items) == 1:
             return _price(items[0])
         return 0
 
     @staticmethod
+    def _issue_segments(text_l: str) -> list[tuple[str, str]]:
+        """Split a ticket into (issue_class, clause) pairs for multi-issue claims.
+
+        "The yoghurt was spoiled, photo attached. And the bread was missing."
+        -> [("spoiled_item", "...yoghurt...spoiled..."), ("missing_item", "...bread...missing...")]
+        Each segment is priced independently so every affected item is accounted
+        for and capped at its own price.
+        """
+        clauses = [c.strip() for c in re.split(r";|\.|\n|,?\s+\band\b|\balso\b", text_l) if c.strip()]
+        segs: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for c in clauses:
+            kinds: list[str] = []
+            if re.search(r"spoiled|damaged|broken|rotten|mouldy|moldy|expired|\boff\b|smell|soggy|crushed|curdled|melted", c):
+                kinds.append("spoiled_item")
+            if re.search(r"missing|absent|short|undelivered|didn'?t (come|arrive|include)|wasn'?t (there|included|delivered)|no .{0,25}(in|inside|from) (the |my )?(box|order|delivery)", c):
+                kinds.append("missing_item")
+            for k in kinds:
+                if (k, c) not in seen:
+                    seen.add((k, c))
+                    segs.append((k, c))
+        return segs
+
+    @staticmethod
     def _item_named_in_text(item: dict[str, Any], text_l: str) -> bool:
         name = str(first_present(item, "name", "title", "item", "sku", "product", default="") or "").lower().strip()
+        # Category match: "a meal was missing" vs items with kind="meal".
+        kind = str(first_present(item, "kind", "category", "type", default="") or "").lower().strip()
+        if kind and len(kind) >= 4 and kind not in {"item", "food", "line"} and re.search(rf"\b{re.escape(kind)}s?\b", text_l):
+            return True
         if not name:
             return False
         if name in text_l:
@@ -1010,14 +1041,53 @@ class GenericOpsApp:
                 remaining = None
 
         whole_order = bool(re.search(r"\b(whole|entire|all of|everything|every item|full box|whole box|entire box)\b", text_l))
-        # Amount precedence: explicit claim amount > affected order lines >
-        # (whole-order claims only) remaining balance / order total. pay_data is
-        # deliberately NOT mined for a number — a payment record is a cap, not a claim.
-        amt_c = int(extract_amount_cents(payload, ticket) or 0)
+        # Amount precedence: verified affected-item prices > customer-stated
+        # amount > (whole-order claims only) remaining balance / order total.
+        # A customer-stated figure is a claim, not evidence — an approved refund
+        # is still wrong if it exceeds the affected items' prices. pay_data is
+        # deliberately NOT mined for a number — a payment record is a cap.
+        segments = self._issue_segments(text_l)
+        # "Refund the whole box ... a meal was missing" is an item-level claim —
+        # the customer's requested scope does not widen the verified defect. A
+        # whole-scope segment ("the whole box was damaged") keeps whole_order.
+        item_scoped = any(not re.search(r"whole|entire|all|every|full", t) for _, t in segments)
+        if item_scoped:
+            whole_order = False
+        # Segments requiring evidence the ticket lacks can't be paid now; the
+        # remaining verified segments still settle (partial payout + ask).
+        payable_segments = [
+            s for s in segments
+            if not (
+                needs_photo
+                and not has_photo
+                and any(k in s[0] or s[0].startswith(k) for k in self.photo_issue_types)
+            )
+        ]
+        partial_ask_photo = bool(segments) and len(payable_segments) < len(segments)
+        unresolved_segments = 0
+        amt_c = 0
+        if len(payable_segments) > 1:
+            for s_intent, s_text in payable_segments:
+                part = self._order_claim_amount(order, s_intent, s_text, False)
+                if part > 0:
+                    amt_c += part
+                else:
+                    unresolved_segments += 1
         if amt_c <= 0:
-            amt_c = self._order_claim_amount(order, intent, text_l, whole_order)
+            if needs_photo and not has_photo and segments:
+                # Only non-photo-gated segments may be priced for payout; the
+                # photo-required items stay behind the evidence gate below.
+                joined = " ".join(t for _, t in payable_segments)
+                amt_c = self._order_claim_amount(order, intent, joined, False) if payable_segments else 0
+            else:
+                amt_c = self._order_claim_amount(order, intent, text_l, whole_order)
+        if amt_c <= 0 and not (needs_photo and not has_photo and segments and not payable_segments):
+            amt_c = int(extract_amount_cents(payload, ticket) or 0)
         if amt_c <= 0 and whole_order:
             amt_c = int(remaining or first_present(order, "total_cents", "total", "amount_cents", "paid_cents", default=0) or 0)
+        if amt_c <= 0 and needs_photo and not has_photo and segments and not payable_segments:
+            await self._close(ticket_id, "pending", "Sorry to hear that — could you attach a photo so we can process this right away?", request_id, "needphoto")
+            return {"status": "handled", "summary": "Evidence required; requested photo before payout"}
         if amt_c <= 0:
             await self._close(ticket_id, "pending", "Could you confirm the amount or item affected so we can calculate the refund?", request_id, "needamt")
             return {"status": "handled", "summary": "Amount undetermined; asked customer"}
@@ -1025,14 +1095,27 @@ class GenericOpsApp:
             if remaining <= 0:
                 await self._close(ticket_id, "solved", "This order is already fully refunded/credited — nothing further is due.", request_id, "zerorem")
                 return {"status": "handled", "summary": "Zero remaining balance; declined"}
-            # A chase-up ticket ("still waiting", "writing again") whose claim is
-            # already covered by prior refunds on the order is a duplicate, not a
-            # new claim — explain instead of paying twice.
+            # A chase-up ticket ("still waiting", "following up") whose claim is
+            # already covered by prior refunds on the order is a duplicate, not
+            # a new claim — explain instead of paying twice. A genuinely new
+            # incident ("missing AGAIN", "another box", "second delivery") is
+            # never deduped this way — business idempotency stays intact.
             refunded_so_far = int(pay_data.get("refunded") or pay_data.get("refunded_amount") or 0)
-            if refunded_so_far >= amt_c and re.search(
-                r"still waiting|writing again|follow.?up|already (asked|reported|requested|wrote)|again\b|second time|remind",
+            chase = re.search(
+                r"still waiting|writing again to (check|chase|follow)|follow.?up|"
+                r"already (asked|reported|requested|wrote)|any update|"
+                r"status of (my|the) (refund|claim)|reminder|remind",
                 text_l,
-            ):
+            )
+            new_incident = re.search(
+                r"\b(missing|spoiled|damaged|wrong|late|absent|short|broken|defective|melted|crushed|bad)\b.{0,45}\bagain\b|"
+                r"\bagain\b.{0,45}\b(missing|spoiled|damaged|wrong|late|absent|short|broken)\b|"
+                r"another (box|delivery|order|item|issue)|"
+                r"second (box|delivery|order|incident)|this (box|delivery|order|time)|"
+                r"new (issue|incident|delivery|box|order)|happened again|once more",
+                text_l,
+            )
+            if refunded_so_far >= amt_c and chase and not new_incident:
                 await self._close(ticket_id, "solved", "Good news — your refund was already issued for this order; it can take a few days to arrive.", request_id, "alreadyref")
                 return {"status": "handled", "summary": f"Follow-up on already-refunded claim ({refunded_so_far}c); no new payout"}
             amt_c = min(amt_c, remaining)
@@ -1097,7 +1180,8 @@ class GenericOpsApp:
 
         # Evidence gate — only blocks direct payout; over-limit claims were
         # already deferred to approval above and re-verify evidence on decision.
-        if needs_photo and not has_photo:
+        # On multi-issue tickets the verified non-evidence segments still pay.
+        if needs_photo and not has_photo and not (partial_ask_photo and amt_c > 0):
             await self._close(ticket_id, "pending", "Sorry to hear that — could you attach a photo so we can process this right away?", request_id, "needphoto")
             return {"status": "handled", "summary": "Evidence required; requested photo before payout"}
 
@@ -1114,7 +1198,16 @@ class GenericOpsApp:
             self.db.release_business_operation(op_key)
             return {"status": "failed", "summary": f"{tool} failed: {exc}"}
         await self._post_payout_notifications(order_id, amt_c, intent, request_id)
-        await self._close(ticket_id, "solved", "Sorry about that — we've issued your refund/credit to the original payment method.", request_id, "paid")
+        if partial_ask_photo:
+            reply = "We've refunded the verified items — for the spoiled/damaged items, please attach a photo so we can process those too."
+            close_status = "pending"
+        elif unresolved_segments:
+            reply = "We've refunded the items we could verify — could you confirm which other items were affected so we can process the rest?"
+            close_status = "pending"
+        else:
+            reply = "Sorry about that — we've issued your refund/credit to the original payment method."
+            close_status = "solved"
+        await self._close(ticket_id, close_status, reply, request_id, "paid")
         return {"status": "handled", "summary": f"{method} {amt_c}c issued on {order_id} ({self.version})"}
 
     async def _post_payout_notifications(self, order_id: str | None, amt_c: int, intent: str, request_id: str) -> None:
