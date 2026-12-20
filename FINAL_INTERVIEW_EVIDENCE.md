@@ -1,6 +1,6 @@
 # Final Interview Evidence Sheet
 
-Every number below is pulled from checked-in artifacts (`evidence/cost_reconciliation.json`, `examiner_vault/`, `evidence/mold_provenance_audit_*.json`, `deliveries/`, `ledger/`). Submitted run: **`01a29080-46d4-7654-889d-d90d97c58b38`** (Larkspur Pantry, 91/100), harness commit `49cf38b`. This sheet commit: `6f83b32`.
+Every number below is pulled from checked-in artifacts (`evidence/cost_reconciliation.json`, `examiner_vault/`, `evidence/mold_provenance_audit_*.json`, `deliveries/`, `ledger/`). Submitted run: **`01a29080-46d4-7654-889d-d90d97c58b38`** (Larkspur Pantry, 91/100), harness commit `49cf38b`. This sheet commit: `7949c7b` (identical code to the regression-tested `c65d626` — the only delta is this file).
 
 > **Terminology**: "issue #N" refers to harness-created records in the product repo's `ISSUES.jsonl` — **not** Sim Hours ticket IDs (`LK-*`/`TK-*`). Issue #13 and ticket `LK-13` are unrelated.
 
@@ -13,7 +13,7 @@ Every number below is pulled from checked-in artifacts (`evidence/cost_reconcili
 | Checks & gate | 23/23 checks, 2/2 mutants, real blocked release | `examiner_vault/larkspur-pantry/verdict_v2.json`; gate algorithm in `CHECKS_AND_GATE.md`; blocked: run `01a2902f` v2 17/23 | Checks are synthetic mocks; mutation-catch measured not blocking |
 | Deployment & traffic | Atomic v1→v2 under gate + health check | v1 `4cc4be4f` 164 deliveries → v2 `ad1dc802` 156; change 100, availability 100, exactly_once 100 | In-flight approvals keep v1-era payout intent by design |
 | Routing & cost | Canonical reconciliation from ledger | run-8: 16 calls, **$0.01250**, 17,731+5,621 tokens, $0.000039/delivery; grand total 176 calls/$0.08349 | Provider-recorded spend only — Sim Hours' `cost` axis was `not measured`; no invented prices |
-| Claims | Every cited path machine-checked | `scripts/validate_claims.py` — 36 refs, verdict ok | Structure checked, semantics human-classified |
+| Claims | Every cited path machine-checked | `scripts/validate_claims.py` — 40 refs, verdict ok | Structure checked, semantics human-classified |
 | Explaining the code | This sheet | all values from generated artifacts | figures reflect commit `6f83b32` |
 
 ## 1. Why the factory is separate from the deterministic runtime
@@ -21,7 +21,7 @@ Every number below is pulled from checked-in artifacts (`evidence/cost_reconcili
 30s: The money path is small and deterministic — every live delivery is decided by emitted code with idempotent claims, so it's auditable and reproducible. All probabilistic work (persona interviews, LLM policy compilation) runs once in the factory at build time and can never sit in a live delivery path.
 
 - Implementation: `src/harness/pipeline.py` (orchestration) vs `src/harness/products/generic_ops.py` (emitted deterministic engine).
-- Evidence: `deliveries/01a29080-….jsonl` — 320 deliveries, `served_by_version` attributed, zero LLM calls in the delivery path (ledger `deterministic-runtime` rows only for `deploy`/runtime).
+- Evidence: `deliveries/01a29080-….jsonl` — **320 recorded delivery rows**, `served_by_version` attributed, zero LLM calls in the delivery path (ledger `deterministic-runtime` rows only for `deploy`/runtime). Sim Hours scored **312** of them inside its grading window — 320 is our local record count, 312 is the grader's scored case count; they are different measurements of the same run.
 - Limitation: the product executes whatever the mold says — a wrong discovered policy is applied *perfectly* (run-8 `spoiled_photo_outcome` conflict is the concrete instance).
 
 ## 2. How a stakeholder statement becomes a mold rule
@@ -72,10 +72,11 @@ Every number below is pulled from checked-in artifacts (`evidence/cost_reconcili
 
 From `evidence/cost_reconciliation.json` (generated, `--check` passes, stage/model/run totals reconcile):
 
-- Run-8 `01a29080`: **16 ledger entries, $0.01250217 provider-recorded spend**, 17,731 prompt + 5,621 completion tokens, ~157.9s total latency. Per stage: `discover` 4 calls/$0.00068, `analyze` 2/$0.00109, `examine` 2/$0.01072, `analyse_mold`+`implement`+`examine_and_gate`+`deploy` $0.00 (deterministic). Deliveries: 320 → **$0.000039 per successful delivery**.
+- Run-8 `01a29080`: **16 ledger entries total — of which 6 are actual model-provider calls** (`discover`×2 + `analyze`×2 + `examine`×2, one set per v1/v2 build) carrying **$0.01250217 provider-recorded spend**, 17,731 prompt + 5,621 completion tokens. The other 10 entries are deterministic stage records (`analyse_mold`, `implement`, `examine_and_gate`, `deploy`, plus `discover` orchestration rows) with `cost_usd` 0 — they are not model calls. Deliveries: **320 recorded rows** (Sim Hours scored **312** cases) → **$0.000039 per recorded successful delivery**.
 - **Two different cost axes — never conflated**: $0.01250 is *our* gateway spend metered in `ledger/larkspur-pantry.jsonl`; Sim Hours' own `cost` axis for the run was `not measured`. The reconciler synthesizes no prices — every figure is a recorded `cost_usd`.
 - All products/runs: 176 calls (161 ok / 15 failed / 24 retried), **$0.08349**, `unpriced_calls` 0 — no cost is estimated, only recorded.
 - Provider alternation: 4 `provider:openrouter` `examine` calls (`anthropic/claude-haiku-5.5`); zero true retry-fallbacks recorded.
+- **Measured routing choice**: `examine` selected `gemini-3-flash-preview` (tier ≥2 floor + `prefer_distinct_from` builder's `gemini-3.8-flash`), 2 calls at $0.00236 and $0.00837 — measured, recorded spend. The cheaper `gemini-3.1-flash-lite-preview` used for `discover`/`analyze` ($0.0003–0.0006/call) was *unavailable* under the stage policy, so no savings claim is made — this is a selection rationale, not a cost optimization.
 - Limitation: mock-benchmark savings are labeled counterfactual in RESULTS.md — they are not live measurements and are excluded from the reconciliation.
 
 ## 9. How safe V1→V2 switching works
