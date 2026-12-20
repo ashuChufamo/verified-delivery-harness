@@ -50,6 +50,8 @@ Commit `ad1dc8024fc835571fdfe5a2f292b4127e8166df` in product repo `workdir/produ
 
 See `CLAIMS.md` trust matrix. Headlines: safe now — policy refunds, idempotent payouts, change-over, subscription ops; supervision advised — multi-issue tickets, novel follow-up phrasing; unverified — other unseen domains. Fundamental limit: deterministic runtime executes whatever the mold says, so a wrong discovered policy is applied perfectly.
 
+- **Claim-amount derivation** (post-evaluation remediation, `generic_ops.py::_order_claim_amount`): precedence is verified item price → customer-stated amount → whole-order balance. An item resolves via customer-confirmed identity (uniquely named) or authoritative order evidence (status flags, which also narrow named candidates); if candidates still disagree on price the engine asks the customer to clarify — a stated total never fills the gap and approval never legitimizes an excess. Not live-verified; run-8 evidence is untouched.
+
 ## 7. Factory → live-product architecture
 
 `server.py`/`relay.py` (signed webhooks) → `pipeline.py` (orchestrates) → `discovery.py` (interviews → transcript) → `unseen_llm.py`/`prose_compiler.py` (+ `mold.py`) → `builder.py` (emits standalone `app.py`/`runtime_lib.py`/`mold.json`) → `examiner.py` gate → `git_ops.py` (issue + commit + release) → `runtime_manager.py` blue-green slot serves live deliveries via emitted `generic_ops.py` engine → `world_client.py` (retries, idempotency keys) → `db.py`/`StandaloneStore` (claims, dedupe). Evidence: `deliveries/`, `conversations/`, `ledger/`, `examiner_vault/`, `RELEASES.md`, `evidence/product_repos/`.

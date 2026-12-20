@@ -479,3 +479,130 @@ def test_multi_issue_ticket_pays_unproven_segment_only_after_photo(tmp_path):
     assert len(refunds) == 1 and refunds[0].get("amount") == 700
     replies = [a.get("text", "") for t, a in calls if t == "helpdesk_reply"]
     assert any("photo" in r for r in replies)
+
+
+def test_ambiguous_item_claim_asks_clarification(tmp_path):
+    """Singular claim with multiple priced candidates and no customer-confirmed
+    identity or status-flagged evidence -> ask, never guess the cheapest."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "A meal was missing.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "tagine", "kind": "meal", "price_cents": 1500},
+        {"id": "i2", "name": "pie", "kind": "meal", "price_cents": 1400},
+        {"id": "i3", "name": "bread", "kind": "bread", "price_cents": 2900},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    assert res["status"] == "handled"
+    assert not any(t == "payments_refund" for t, _ in calls)
+    assert not any(t == "teamchat_request_approval" for t, _ in calls)
+    replies = [a.get("text", "") for t, a in calls if t == "helpdesk_reply"]
+    assert any("confirm" in r or "amount or item" in r for r in replies)
+
+
+def test_ambiguous_claim_never_uses_stated_total(tmp_path):
+    """A stated figure attached to an ambiguous claim is a claim, not
+    evidence — the order total must not be paid and approval must not be
+    requested for it."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "Refund the whole box, 59.00 — a meal was missing.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "tagine", "kind": "meal", "price_cents": 1500},
+        {"id": "i2", "name": "pie", "kind": "meal", "price_cents": 1400},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    assert res["status"] == "handled"
+    assert not any(t == "payments_refund" for t, _ in calls)
+    assert not any(t == "teamchat_request_approval" for t, _ in calls)
+
+
+def test_uniquely_named_item_resolves_ambiguity(tmp_path):
+    """Customer-confirmed identity: naming one item among same-kind
+    candidates pays that item's verified price."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The tagine was missing from my box.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "tagine", "kind": "meal", "price_cents": 1500},
+        {"id": "i2", "name": "pie", "kind": "meal", "price_cents": 1400},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 1500
+
+
+def test_status_flagged_item_resolves_ambiguity(tmp_path):
+    """Authoritative order evidence: a status flag on one candidate line
+    resolves which item the claim covers."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "A meal was missing.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "tagine", "kind": "meal", "price_cents": 1500, "status": "missing"},
+        {"id": "i2", "name": "pie", "kind": "meal", "price_cents": 1400},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 1500
+
+
+def test_combined_payout_respects_remaining_refund_cap(tmp_path):
+    """Multi-issue sum is clamped to the remaining refundable balance —
+    verified items 1600 but only 1200 refundable left -> pays 1200."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The yoghurt was spoiled, photo attached. And the bread was missing.",
+        "status": "open",
+    }
+    order = _order(4500, items=[
+        {"id": "i1", "name": "yoghurt", "price_cents": 900, "status": "spoiled"},
+        {"id": "i2", "name": "bread", "price_cents": 700, "status": "missing"},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=4500, refunded=3300), photo=True)
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 1200
+
+
+def test_multi_issue_ambiguous_segment_pays_resolved_only(tmp_path):
+    """One verified segment pays; the ambiguous sibling segment is left for
+    clarification instead of a guessed amount."""
+    calls: list = []
+    ticket = {
+        "ticket_id": "T-1", "order_id": "O-1",
+        "text": "The bread was missing. And a meal was missing.",
+        "status": "open",
+    }
+    order = _order(5900, items=[
+        {"id": "i1", "name": "bread", "price_cents": 700, "status": "missing"},
+        {"id": "i2", "name": "tagine", "kind": "meal", "price_cents": 1500},
+        {"id": "i3", "name": "pie", "kind": "meal", "price_cents": 1400},
+    ])
+    app = _app(tmp_path, calls, ticket, order, _payment(paid=5900))
+    res = _deliver(app)
+    refunds = [a for t, a in calls if t == "payments_refund"]
+    assert res["status"] == "handled"
+    assert len(refunds) == 1 and refunds[0].get("amount") == 700
+    replies = [a.get("text", "") for t, a in calls if t == "helpdesk_reply"]
+    assert any("confirm" in r for r in replies)

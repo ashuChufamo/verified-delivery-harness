@@ -811,9 +811,13 @@ class GenericOpsApp:
 
         Item-level claims sum the prices of lines matching the complaint class
         (or named in the ticket); whole-order claims use all lines. A lone-line
-        order yields that line's price. Ambiguous multi-line claims return 0 so
-        the caller defers rather than guessing. Never returns the order total
-        for a partial claim.
+        order yields that line's price. Returns 0 when no amount is derivable
+        and -1 when the claim is ambiguous — matched candidates disagree on
+        price and neither customer-confirmed identity (a uniquely named item)
+        nor authoritative order evidence (status-flagged lines) resolves which
+        item is meant — so the caller asks for clarification rather than
+        guessing or falling back to the customer's stated total. Never returns
+        the order total for a partial claim.
         """
         items = order.get("items") or order.get("line_items") or order.get("lines") or []
         if not isinstance(items, list):
@@ -853,16 +857,28 @@ class GenericOpsApp:
                 wanted = classes["spoiled_item"]
             elif re.search(r"missing|absent|short", text_l):
                 wanted = classes["missing_item"]
-        matched: list[Any] = []
-        if wanted:
-            matched = [i for i in items if str((i or {}).get("status") or "").lower() in wanted]
-        if not matched:
-            matched = [
-                i
-                for i in items
-                if isinstance(i, dict)
-                and self._item_named_in_text(i, text_l)
-            ]
+        # Resolution order: customer-confirmed identity (item named in text)
+        # intersected with authoritative order evidence (status-flagged lines).
+        # Flagged lines alone apply when the customer named nothing; named
+        # lines alone apply when nothing is flagged. If both exist but
+        # disagree, the claim is ambiguous.
+        named = [
+            i
+            for i in items
+            if isinstance(i, dict)
+            and self._item_named_in_text(i, text_l)
+        ]
+        flagged = (
+            [i for i in items if str((i or {}).get("status") or "").lower() in wanted]
+            if wanted
+            else []
+        )
+        if named and flagged:
+            matched = [i for i in named if i in flagged]
+            if not matched:
+                return -1
+        else:
+            matched = named or flagged
         if matched:
             # "A meal was missing" claims one unit; plural/quantity markers or
             # status-flagged lines claim the full line quantity.
@@ -872,10 +888,11 @@ class GenericOpsApp:
             if multi:
                 return sum(_price(i) for i in matched)
             units = {_unit_price(i) for i in matched}
-            # Singular claim ("a meal") over lines with differing unit prices:
-            # pay the cheapest verified item price — a real item, not the
+            # Singular claim ("a meal") where matched candidates disagree on
+            # price: the affected item is ambiguous — return -1 so the caller
+            # asks the customer to confirm instead of picking one or using the
             # customer's stated total.
-            return units.pop() if len(units) == 1 else (min(units) if units else 0)
+            return units.pop() if len(units) == 1 else (-1 if units else 0)
         if len(items) == 1:
             return _price(items[0])
         return 0
@@ -1081,7 +1098,13 @@ class GenericOpsApp:
                 amt_c = self._order_claim_amount(order, intent, joined, False) if payable_segments else 0
             else:
                 amt_c = self._order_claim_amount(order, intent, text_l, whole_order)
-        if amt_c <= 0 and not (needs_photo and not has_photo and segments and not payable_segments):
+        # Ambiguous item claim (-1): clarification beats guessing — and the
+        # customer's stated amount is a claim, not evidence, so it must not
+        # fill the gap either.
+        ambiguous_claim = amt_c < 0
+        if ambiguous_claim:
+            amt_c = 0
+        if amt_c <= 0 and not ambiguous_claim and not (needs_photo and not has_photo and segments and not payable_segments):
             amt_c = int(extract_amount_cents(payload, ticket) or 0)
         if amt_c <= 0 and whole_order:
             amt_c = int(remaining or first_present(order, "total_cents", "total", "amount_cents", "paid_cents", default=0) or 0)
