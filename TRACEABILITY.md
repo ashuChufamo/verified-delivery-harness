@@ -62,3 +62,5 @@ Halden runs `01a27dac-…` and `01a27de6-…` released commits `ff717c8c`, `0329
 ```
 
 Checks per release row: timestamp vs Friday-open gate (`2026-12-18T06:00Z`, matching `git_ops.FRIDAY_OPEN_UTC`), commit existence in the product repo (or preserved archive/mirror), bot authorship, `[issue #N]/[run:]/[order:]` refs in the commit message, matching issue record (`number` + `run_id`), ledger `release_fingerprint` linkage, and examiner verdict presence. `scripts/audit_evidence.py` additionally reconciles `deliveries/*.jsonl` ↔ SQLite, ledger files ↔ `ledger_entries`, and business idempotency keys.
+
+Each trace also reports a per-hop `chain` — `issue_record`, `release_fingerprint`, `gate_verdict`, `examiner_checks`, `build_artifact`, `live_delivery_linkage` — each `verified` or `missing_link`. Missing hops land in `gaps` (never fabricated): Halden runs 1–2 lack fingerprints/delivery linkage (pre-fingerprint era), Halden/check-client molds lack `generated_app_path`, and contract-check-shop v2 deliveries predate fingerprinted delivery rows. Run-8 v2 is fully verified end-to-end: all six hops `verified`, `156` deliveries carrying `product_git_sha=ad1dc802`.

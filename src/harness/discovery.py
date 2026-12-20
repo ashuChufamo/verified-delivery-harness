@@ -668,6 +668,52 @@ class DiscoveryEngine:
         }
         return params, defaults
 
+    @staticmethod
+    def fact_evidence_patterns() -> dict[str, str]:
+        """Transcript/request evidence patterns per policy_facts key.
+
+        A fact value is only *confirmed* when this pattern matches the
+        stakeholder transcript or the client request text; otherwise the
+        value is an unverified inference/default and must be recorded in
+        `explicit_defaults`. Shared with `scripts/audit_mold_provenance.py`.
+        """
+        return {
+            "spoiled_photo_outcome": r"store credit|credit note|refund",
+            "missing_item_outcome": r"refund|credit",
+            "photo_required_issue_types": r"photo",
+            "contact_window_days": r"\d+\s*days?|week",
+            "min_notice_hours": r"\d+\s*(?:hours?|hrs?)\b.{0,40}notice|notice.{0,40}\d+\s*(?:hours?|hrs?)\b|notice\s+(?:period\s+)?(?:of\s+)?\d+",
+            "delivery_days": r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|deliver(?:y|ies)?\s+(?:on|days?|every)",
+            "cutoff_overrides": r"cut ?off|noon|12:?00|deadline",
+            "office_or_special_accounts": r"office|special account|b2b",
+            "intent_approval_limits": r"approval|limit",
+            "subscription_id_format": r"subscri",
+        }
+
+    @staticmethod
+    def rule_evidence_status(rule_text: str, answer_text: str) -> str:
+        """Three-way provenance for a model-synthesized rule.
+
+        - "confirmed": the attributed stakeholder's answer literally shares
+          the rule's terms/numbers.
+        - "inferred": the stakeholder answered, but the rule content is
+          model-composed (no shared concrete terms).
+        - "default": the attributed stakeholder gave no answer at all.
+
+        A model inference alone is never a confirmation.
+        """
+        if not answer_text:
+            return "default"
+        rule_blob = rule_text.lower()
+        rule_tokens = {t for t in re.split(r"[^a-z0-9]+", rule_blob) if len(t) >= 5}
+        ans_l = answer_text.lower()
+        shared = {t for t in rule_tokens if t in ans_l}
+        if len(shared) >= 2 or (re.search(r"\d", rule_blob) and any(
+            n in ans_l for n in re.findall(r"\d+(?:\.\d+)?", rule_blob)
+        )):
+            return "confirmed"
+        return "inferred"
+
     def _compile_mold(
         self,
         *,
@@ -749,18 +795,7 @@ class DiscoveryEngine:
         # stakeholder transcript or client request text is an explicit default
         # (marked, rationalized, unconfirmed) — never silently "confirmed".
         request_blob = f"{request_text}\n{change_text or ''}".lower()
-        fact_evidence = {
-            "spoiled_photo_outcome": r"store credit|credit note|refund",
-            "missing_item_outcome": r"refund|credit",
-            "photo_required_issue_types": r"photo",
-            "contact_window_days": r"\d+\s*days?|week",
-            "min_notice_hours": r"\d+\s*(?:hours?|hrs?)\b.{0,40}notice|notice.{0,40}\d+\s*(?:hours?|hrs?)\b|notice\s+(?:period\s+)?(?:of\s+)?\d+",
-            "delivery_days": r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|deliver(?:y|ies)?\s+(?:on|days?|every)",
-            "cutoff_overrides": r"cut ?off|noon|12:?00|deadline",
-            "office_or_special_accounts": r"office|special account|b2b",
-            "intent_approval_limits": r"approval|limit",
-            "subscription_id_format": r"subscri",
-        }
+        fact_evidence = self.fact_evidence_patterns()
         llm_fact_keys = set((analysis.get("policy_facts") or {}).keys()) if analysis else set()
         for fact_key, fact_val in sorted(pf.items()):
             pat = fact_evidence.get(fact_key)
@@ -815,24 +850,14 @@ class DiscoveryEngine:
                 answers_by_person[t.person_id] = (answers_by_person.get(t.person_id, "") + " " + (t.answer or "")).strip()
 
             def _rule_status(src_p: str, raw_r: dict[str, Any]) -> str:
-                ans = answers_by_person.get(src_p, "")
-                if not ans:
-                    return "default"
                 rule_blob = " ".join(
                     [
                         str(raw_r.get("description") or ""),
                         " ".join(str(p) for p in raw_r.get("preconditions", []) or []),
                         str(raw_r.get("decision_logic") or ""),
                     ]
-                ).lower()
-                rule_tokens = {t for t in re.split(r"[^a-z0-9]+", rule_blob) if len(t) >= 5}
-                ans_l = ans.lower()
-                shared = {t for t in rule_tokens if t in ans_l}
-                if len(shared) >= 2 or re.search(r"\d", rule_blob) and any(
-                    n in ans_l for n in re.findall(r"\d+(?:\.\d+)?", rule_blob)
-                ):
-                    return "confirmed"
-                return "inferred"
+                )
+                return self.rule_evidence_status(rule_blob, answers_by_person.get(src_p, ""))
 
             for idx, raw_r in enumerate(brief_rules, 1):
                 src_p = str(raw_r.get("source_stakeholder") or (people[0]["person_id"] if people else "brief"))

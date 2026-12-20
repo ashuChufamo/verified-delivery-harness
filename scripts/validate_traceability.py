@@ -1,8 +1,12 @@
 """Traceability validator: verifies the full chain for every recorded release.
 
-Chain: Run ID -> order ID -> ISSUES.jsonl record -> product commit (message refs)
--> examiner verdict (examiner_vault + ledger release_fingerprint) -> RELEASES.md
--> deliveries served_by_version attribution.
+Chain: run -> order/change-order -> ISSUES.jsonl record -> product commit ->
+build artifact (mold/generated app path) -> examiner checks -> verdict -> gate
+decision -> ledger release fingerprint -> RELEASES.md -> deployment -> live
+deliveries carrying the matching release_fingerprint.
+
+Each hop is recorded per trace as "verified" or "missing_link"; genuinely
+absent historical links are listed under `gaps` (never fabricated).
 
 Also enforces the Friday gate: all release timestamps must be >= Friday
 2026-12-18 06:00 UTC for Friday-scenario products (contract-check-shop,
@@ -36,6 +40,7 @@ def _git(repo: Path, *args: str) -> str:
 def validate(root: Path, only_run: str | None = None) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
+    gaps: list[str] = []
     traces: list[dict] = []
 
     # --- parse RELEASES.md ---
@@ -75,7 +80,13 @@ def validate(root: Path, only_run: str | None = None) -> dict:
             "order_id": None,
             "ledger_fingerprint": None,
             "verdict": None,
+            "chain": {},
         }
+
+        def hop(name: str, ok: bool, gap: str | None = None, hard: bool = False) -> None:
+            trace["chain"][name] = "verified" if ok else "missing_link"
+            if not ok and gap:
+                (errors if hard else gaps).append(gap)
 
         # 1. Friday timestamp gate
         try:
@@ -157,6 +168,7 @@ def validate(root: Path, only_run: str | None = None) -> dict:
                 )
             elif f"[{ver}]" not in rec.get("title", ""):
                 warnings.append(f"{pid} {ver}: issue title lacks version tag: {rec.get('title')}")
+        hop("issue_record", bool(m_issue and rec))
 
         # 4. Ledger fingerprint links harness+product commit for this run
         ledger_file = root / "ledger" / f"{pid}.jsonl"
@@ -178,6 +190,11 @@ def validate(root: Path, only_run: str | None = None) -> dict:
                 }
             else:
                 warnings.append(f"{pid} {ver} run {run_id[:8]}: no ledger release_fingerprint for {sha[:8]}")
+            hop(
+                "release_fingerprint",
+                bool(match),
+                f"{pid} {ver} run {run_id[:8]}: release fingerprint for {sha[:8]} not in ledger",
+            )
 
         # 5. Examiner verdict exists for this version
         verdict_file = root / "examiner_vault" / pid / f"verdict_{ver}.json"
@@ -193,10 +210,75 @@ def validate(root: Path, only_run: str | None = None) -> dict:
                 warnings.append(f"{pid} {ver}: recorded verdict shows failed gate (may be pre-repair)")
         else:
             warnings.append(f"{pid} {ver}: no verdict file {verdict_file}")
+        hop(
+            "gate_verdict",
+            verdict_file.exists(),
+            f"{pid} {ver}: examiner verdict file absent ({verdict_file})",
+        )
+
+        # 6. Examiner check artifacts exist (E2E/holdout case files for the gate)
+        check_files = list((root / "examiner_vault" / pid).glob(f"*{ver}*.json"))
+        hop(
+            "examiner_checks",
+            bool(check_files),
+            f"{pid} {ver}: no examiner check artifacts under examiner_vault/{pid}",
+        )
+
+        # 7. Build artifact: mold's generated_app_path recorded + preserved
+        #    (workdir is runtime state; the tracked evidence mirror counts too)
+        gen_path = None
+        for moldf in sorted((root / "workdir" / "products" / pid).glob("mold*.json")) + sorted(
+            (root / "evidence" / "product_repos" / pid).glob("mold*.json")
+        ):
+            try:
+                mj = json.loads(moldf.read_text())
+                gp = (mj.get("learned_params") or {}).get("generated_app_path")
+                if gp and Path(gp).exists():
+                    gen_path = gp
+                    break
+                if gp:
+                    gen_path = gp  # recorded but file absent from this checkout
+            except Exception:
+                continue
+        hop(
+            "build_artifact",
+            bool(gen_path and Path(gen_path).exists()),
+            None if gen_path else f"{pid} {ver}: no generated_app_path recorded in preserved mold",
+        )
+
+        # 8. Deployment -> live delivery: deliveries/<run>.jsonl rows carrying
+        #    served_by_version == ver AND the same product_git_sha fingerprint
+        deliv_file = root / "deliveries" / f"{run_id}.jsonl"
+        linked = 0
+        if deliv_file.exists():
+            for line in deliv_file.read_text().splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                fp = d.get("release_fingerprint") or {}
+                if d.get("served_by_version") == ver and fp.get("product_git_sha") == sha:
+                    linked += 1
+        else:
+            gaps.append(f"{pid} {ver}: deliveries file {deliv_file.name} absent")
+        trace["linked_deliveries"] = linked
+        hop(
+            "live_delivery_linkage",
+            bool(deliv_file.exists()) and linked > 0,
+            None if linked else (
+                f"{pid} {ver} run {run_id[:8]}: no deliveries carry "
+                f"served_by_version={ver}+fingerprint {sha[:8]}"
+            ),
+        )
 
         traces.append(trace)
 
-    return {"ok": not errors, "errors": errors, "warnings": warnings, "traces": traces}
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "gaps": gaps,
+        "traces": traces,
+    }
 
 
 def main() -> int:
