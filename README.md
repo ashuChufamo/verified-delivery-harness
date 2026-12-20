@@ -50,6 +50,17 @@ Two separate git modes are supported in [`src/harness/git_ops.py`](src/harness/g
 2. **Sim Hours Sandbox Mode** (`SIMHOURS_GIT_REMOTE` set):
    - Uses `SIMHOURS_GIT_REMOTE` directly for `origin` pushes (`git -c safe.directory=*`) without requiring GitHub API tokens.
 
+## Evidence & Reports
+
+- [RESULTS.md](RESULTS.md) — all scored runs (Halden 47/49/95; Larkspur 0/30/4/68/79/85/**91**) with per-axis evidence links.
+- [CLAIMS.md](CLAIMS.md) — verified claims, miss post-mortems, client trust matrix, limitations.
+- [TRACEABILITY.md](TRACEABILITY.md) — run→order→issue→commit→verdict→release→delivery chains; `scripts/validate_traceability.py` re-verifies them.
+- [CHECKS_AND_GATE.md](CHECKS_AND_GATE.md) — examiner coverage matrix, check anatomy, blocked vs passed releases, mutation/Z3 scope.
+- [ROUTING_EVIDENCE.md](ROUTING_EVIDENCE.md) — ledger-measured routing decisions with cost/latency.
+- [INTERVIEW_SOURCE_OF_TRUTH.md](INTERVIEW_SOURCE_OF_TRUTH.md) — interview answers pinned to real paths/IDs.
+- [FINAL_RUBRIC_AUDIT.md](FINAL_RUBRIC_AUDIT.md) — remediation status per grading criticism.
+- `ledger/`, `conversations/`, `deliveries/`, `examiner_vault/`, `evidence/` — raw artifacts.
+
 ## Attribution & Reused Concepts
 
 - **Stage & Model Routing Principles**: Adapted from Week 1's [`routed-harness-week1`](../routed-harness-week1/DESIGN.md) (`policy/router-policy.json` v0.4.0, `src/router.ts`, `src/cost.ts`), preserved unchanged in its own directory. Reused concepts: deterministic policy-clamped tier floors (`default`, `sensitive`, `failure` step-up), budget ceiling clamping, and cost-aware separation of deterministic work from LLM calls. Implemented natively in Python (`src/harness/router.py`) without runtime dependency on Pi.

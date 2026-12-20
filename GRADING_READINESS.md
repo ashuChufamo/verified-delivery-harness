@@ -1,5 +1,7 @@
 # Grading Readiness Matrix (Strict Phase 3B Audit)
 
+> Historical snapshot — superseded by [FINAL_RUBRIC_AUDIT.md](FINAL_RUBRIC_AUDIT.md) for the second-round submission.
+
 ---
 
 ## A. Wednesday Halden Trail Interim (Sim Hours)

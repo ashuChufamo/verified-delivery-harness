@@ -111,17 +111,30 @@ class Mold:
             lines.append("- None (all parameters confirmed by stakeholders)")
         else:
             for d in self.explicit_defaults:
-                lines.append(f"- **{d.get('field')}** = `{d.get('value')}`: {d.get('reason')}")
+                extra = ""
+                if d.get("provenance") or d.get("risk"):
+                    extra = (
+                        f" [status: {d.get('status', 'default')};"
+                        f" provenance: {d.get('provenance', 'n/a')};"
+                        f" risk: {d.get('risk', 'n/a')}]"
+                    )
+                lines.append(f"- **{d.get('field')}** = `{d.get('value')}`: {d.get('reason')}{extra}")
 
         lines.extend(["", "## Conflicts Resolved"])
         if not self.conflicts_resolved:
             lines.append("- None")
         else:
             for c in self.conflicts_resolved:
-                lines.append(
-                    f"- **{c.get('conflict_id')}**: {c.get('summary')} -> "
-                    f"Resolution: {c.get('resolution')} (`{c.get('source_ref')}`)"
-                )
+                if c.get("field"):
+                    lines.append(
+                        f"- **{c.get('field')}**: model value `{c.get('model_value')}` -> "
+                        f"resolved to `{c.get('resolved_to')}` ({c.get('basis')})"
+                    )
+                else:
+                    lines.append(
+                        f"- **{c.get('conflict_id')}**: {c.get('summary')} -> "
+                        f"Resolution: {c.get('resolution')} (`{c.get('source_ref')}`)"
+                    )
 
         lines.extend(["", "## Business Rules"])
         for r in self.rules:

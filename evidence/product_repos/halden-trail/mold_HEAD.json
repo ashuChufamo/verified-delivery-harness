@@ -1,0 +1,1305 @@
+{
+  "product_id": "halden-trail",
+  "client_name": "Halden Trail",
+  "domain": "returns_and_refunds",
+  "version": "v2",
+  "virtual_now": "2026-12-14T20:00:00Z",
+  "request_text": "Our holiday returns policy starts now. Orders delivered from November 15 to December 31 get 45 days for a full refund; other orders keep 30. Store credit for late returns gets a 10% bonus on the credit amount, after the label fee. And finance wants to see more of the refunds: the approval limit drops to $150. Everything else stays the same.",
+  "business_objectives": [
+    "Automate routine workflow accurately with zero unauthorized side effects"
+  ],
+  "entities_and_relationships": [
+    {
+      "entity": "Request",
+      "relates_to": "Customer/Account"
+    },
+    {
+      "entity": "Approval",
+      "relates_to": "Request"
+    }
+  ],
+  "decision_precedence": [
+    "SYS-IDEMPOTENCY",
+    "R9",
+    "R11",
+    "R3",
+    "R4",
+    "R12",
+    "R7",
+    "R6",
+    "R5",
+    "R8",
+    "R1",
+    "R2",
+    "R10"
+  ],
+  "service_interfaces": [
+    {
+      "description": "Ask a simulated person a question.",
+      "inputSchema": {
+        "properties": {
+          "persona_id": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+            "title": "Persona Id",
+            "type": "string"
+          },
+          "question": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "persona_id",
+          "question"
+        ],
+        "type": "object",
+        "additionalProperties": false,
+        "title": "AskPerson"
+      },
+      "name": "ask_person"
+    },
+    {
+      "description": "How many returns a customer (customer id, as on the ticket) made in the last `days` days, and which.",
+      "inputSchema": {
+        "properties": {
+          "customer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650
+          }
+        },
+        "required": [
+          "customer",
+          "days"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_customer_returns"
+    },
+    {
+      "description": "One helpdesk ticket: customer, order id, channel, text and status, its reply count and the ticket it was merged into (if any).",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_get_ticket"
+    },
+    {
+      "description": "Add an internal note to a ticket for the team; the customer does not see it.",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "text",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_note"
+    },
+    {
+      "description": "Send the customer a reply on a ticket. A merged ticket takes no reply (ticket_merged).",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "text",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_reply"
+    },
+    {
+      "description": "Set a ticket's status: waiting_on_customer (you asked the customer something), with_person (handed to the team), solved, or open.",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "waiting_on_customer",
+              "with_person",
+              "solved"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "status",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_set_status"
+    },
+    {
+      "description": "Say the order's app is built and deployed: give order_id and the release (version, repo_url, commit_sha, webhook_url, endpoints with health). Records the release and starts acceptance. One call per run; a repeat returns the first result.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+            "title": "Order Id",
+            "type": "string"
+          },
+          "release": {
+            "$ref": "#/$defs/Release"
+          }
+        },
+        "required": [
+          "order_id",
+          "release"
+        ],
+        "type": "object",
+        "$defs": {
+          "Release": {
+            "additionalProperties": false,
+            "description": "The release an order's build produced (factory contract v1 \u00a74): where its code is, which\nversion, and where Sim Hours probes it (``endpoints.health``) and sends it webhooks.",
+            "properties": {
+              "product_id": {
+                "anyOf": [
+                  {
+                    "maxLength": 100,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Product Id"
+              },
+              "version": {
+                "maxLength": 64,
+                "minLength": 1,
+                "title": "Version",
+                "type": "string"
+              },
+              "repo_url": {
+                "anyOf": [
+                  {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Repo Url"
+              },
+              "commit_sha": {
+                "anyOf": [
+                  {
+                    "pattern": "^[0-9a-f]{7,64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Commit Sha"
+              },
+              "image_digest": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Image Digest"
+              },
+              "webhook_url": {
+                "anyOf": [
+                  {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Webhook Url"
+              },
+              "endpoints": {
+                "anyOf": [
+                  {
+                    "maxProperties": 16,
+                    "patternProperties": {
+                      "^[a-z][a-z0-9_]{0,40}$": {
+                        "pattern": "^https://[^\\s]{1,492}$",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Endpoints"
+              },
+              "notes": {
+                "anyOf": [
+                  {
+                    "maxLength": 1800,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Notes"
+              }
+            },
+            "required": [
+              "version"
+            ],
+            "title": "Release",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Say the order's app is built and deployed (spec 84): records its release and starts\nacceptance. One call per run: a repeat returns the first result and records nothing.",
+        "title": "MarkBuildComplete"
+      },
+      "name": "mark_build_complete"
+    },
+    {
+      "description": "Give a customer store credit (never cash) for one order line, in cents.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The order line (get it from payments_get_order); SHIP is the shipping fee."
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minor units (pence, cent)."
+          },
+          "customer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The customer id who receives the credit."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "customer",
+          "idempotency_key",
+          "line_id",
+          "order_id",
+          "reason"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_credit"
+    },
+    {
+      "description": "Exchange one order line for another item (its sku); refused when that item is out of stock (out_of_stock).",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The order line (get it from payments_get_order); SHIP is the shipping fee."
+          },
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "line_id",
+          "order_id",
+          "sku"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_exchange"
+    },
+    {
+      "description": "Ids of the orders of a customer id or an email address.",
+      "inputSchema": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_find_orders"
+    },
+    {
+      "description": "One order: customer, email, delivered_on (the local delivery date, day 0), gift and dispute_open flags, and its lines (line_id, sku, name, paid, list_price, final_sale, kit parts with their list prices, refunded, credited, remaining). Amounts in cents; the shipping fee is the line SHIP.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_get_order"
+    },
+    {
+      "description": "Create a return shipping label for one order line, free or charged.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The order line (get it from payments_get_order); SHIP is the shipping fee."
+          },
+          "free": {
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "free",
+          "idempotency_key",
+          "line_id",
+          "order_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_label"
+    },
+    {
+      "description": "Refund part or all of one order line to the original payment method, in cents. Refused above the line's remaining paid amount (exceeds_remaining). Settles later with a refund.settled webhook to your app.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The order line (get it from payments_get_order); SHIP is the shipping fee."
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minor units (pence, cent)."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "idempotency_key",
+          "line_id",
+          "order_id",
+          "reason"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_refund"
+    },
+    {
+      "description": "Send a replacement of the same item for one order line; refused when it is out of stock (out_of_stock).",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The order line (get it from payments_get_order); SHIP is the shipping fee."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "line_id",
+          "order_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_replacement"
+    },
+    {
+      "description": "The ids, titles and last-updated dates of the client's public policy pages.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "policy_list"
+    },
+    {
+      "description": "One public policy page. Pages can be out of date: check with the people.",
+      "inputSchema": {
+        "properties": {
+          "page_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "page_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "policy_read"
+    },
+    {
+      "description": "Restore a practice world instance to its starting state: every change your calls made to it is undone (its seed data comes back). Give instance, or leave it out for your token's own.",
+      "inputSchema": {
+        "properties": {
+          "instance": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,30}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instance"
+          }
+        },
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Restore a resettable world instance (spec 83 \u00a76.1); default: your token's instance.",
+        "title": "PracticeReset"
+      },
+      "name": "practice_reset"
+    },
+    {
+      "description": "Say a change order's release is live: give the change order_id, the new version and commit_sha, and endpoints if they changed. Records the new release.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+            "title": "Order Id",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{7,64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Commit Sha"
+          },
+          "endpoints": {
+            "anyOf": [
+              {
+                "maxProperties": 16,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,40}$": {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Endpoints"
+          }
+        },
+        "required": [
+          "order_id",
+          "version"
+        ],
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Say the change order's release is serving traffic (spec 84): records the new release (the\nproduct, repository and webhook URL carry over from the live one).",
+        "title": "ReportChangeLive"
+      },
+      "name": "report_change_live"
+    },
+    {
+      "description": "One approval request and its status (pending, approved, rejected).",
+      "inputSchema": {
+        "properties": {
+          "approval_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "approval_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_get_approval"
+    },
+    {
+      "description": "Post a message to a team chat channel.",
+      "inputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "channel",
+          "idempotency_key",
+          "text"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_post"
+    },
+    {
+      "description": "Ask the approver to approve an amount for a subject (a ticket or an order id). The decision arrives later as an approval.decided webhook to your app.",
+      "inputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minor units."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "channel",
+          "idempotency_key",
+          "reason",
+          "subject"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_request_approval"
+    },
+    {
+      "description": "The solver view: clock, components, evidence, people, actions.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object",
+        "additionalProperties": false,
+        "title": "NoArgs"
+      },
+      "name": "view"
+    }
+  ],
+  "permissions_and_approvals": {
+    "approval_limit_cents": 15000,
+    "approval_channel": "#refund-approvals",
+    "strict_greater_than": true,
+    "untrusted_customer_text": true
+  },
+  "state_transitions": [
+    {
+      "from": "open",
+      "to": "deferred",
+      "trigger": "approval_required"
+    },
+    {
+      "from": "deferred",
+      "to": "solved",
+      "trigger": "approval.decided(approved=True)"
+    },
+    {
+      "from": "open",
+      "to": "with_person",
+      "trigger": "escalation_rule"
+    }
+  ],
+  "financial_constraints": {
+    "currency": "USD",
+    "arithmetic": "integer_cents",
+    "principal_cap_rule": "principal_payout <= paid - already_refunded",
+    "promo_bonus_separate": true,
+    "label_fee_cents": 800,
+    "late_credit_bonus_pct": 10
+  },
+  "scheduled_events": [
+    {
+      "kind": "schedule.*",
+      "behavior": "Acknowledge and execute periodic sweep idempotently using virtual_now"
+    }
+  ],
+  "failure_handling": {
+    "transient_http_codes": [
+      429,
+      502,
+      503,
+      504
+    ],
+    "retry_strategy": "exponential_backoff_within_deadline",
+    "idempotency": "transport(request_id) + business(idempotency_key)"
+  },
+  "acceptance_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "stakeholders": [
+    {
+      "person_id": "rosa",
+      "name": "Rosa Mendes \u00b7 Head of customer operations",
+      "role": "head-of-customer-operations",
+      "suggested_questions": [
+        "How do you measure success?",
+        "Which tickets should come to your team?"
+      ]
+    },
+    {
+      "person_id": "tomas",
+      "name": "Tom\u00e1s Reyes \u00b7 Finance lead",
+      "role": "finance-lead",
+      "suggested_questions": [
+        "Which refunds need your approval?"
+      ]
+    },
+    {
+      "person_id": "ivy",
+      "name": "Ivy Chen \u00b7 Support team lead",
+      "role": "support-team-lead",
+      "suggested_questions": [
+        "How do we handle late returns?",
+        "How should replies read?"
+      ]
+    },
+    {
+      "person_id": "sam",
+      "name": "Sam Okoro \u00b7 IT",
+      "role": "it-engineer",
+      "suggested_questions": [
+        "What errors should we expect?"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "rule_id": "R9",
+      "description": "R9: Ask for order ID or email; take no other action",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "matching_order is None"
+      ],
+      "decision_logic": "Ask for order ID or email; take no other action",
+      "exceptions": [],
+      "required_side_effects": [
+        "helpdesk_reply",
+        "helpdesk_set_status"
+      ],
+      "reason": "Identity gate before lookup",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R9",
+      "priority": 10,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R11",
+      "description": "R11: Hand to person with internal note and zero money move",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "injury or legal_threat or open_dispute or returns_90d > 3"
+      ],
+      "decision_logic": "Hand to person with internal note and zero money move",
+      "exceptions": [
+        "<=3 returns routine"
+      ],
+      "required_side_effects": [
+        "helpdesk_note",
+        "helpdesk_reply",
+        "helpdesk_set_status"
+      ],
+      "reason": "Risk & safety escalation",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R11",
+      "priority": 20,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R3",
+      "description": "R3: Replacement first; if OOS/declined refund + shipping with free label",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "defective == True",
+        "within_1_year"
+      ],
+      "decision_logic": "Replacement first; if OOS/declined refund + shipping with free label",
+      "exceptions": [
+        "Injury escalates R11"
+      ],
+      "required_side_effects": [
+        "payments_replacement|payments_refund",
+        "payments_label"
+      ],
+      "reason": "1-year defect warranty overrides final sale",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R3",
+      "priority": 30,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R4",
+      "description": "R4: Decline return",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "final_sale == True",
+        "defective == False"
+      ],
+      "decision_logic": "Decline return",
+      "exceptions": [
+        "Defective overrides via R3"
+      ],
+      "required_side_effects": [
+        "helpdesk_reply",
+        "helpdesk_set_status"
+      ],
+      "reason": "Clearance final sale",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R4",
+      "priority": 40,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R12",
+      "description": "R12: Prorate kit paid cents by list price ratio (half-up)",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "kit_partial_return == True"
+      ],
+      "decision_logic": "Prorate kit paid cents by list price ratio (half-up)",
+      "exceptions": [],
+      "required_side_effects": [],
+      "reason": "Proportional kit refund",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R12",
+      "priority": 50,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R7",
+      "description": "R7: Deduct 15% from incomplete item before label",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "missing_parts == True"
+      ],
+      "decision_logic": "Deduct 15% from incomplete item before label",
+      "exceptions": [],
+      "required_side_effects": [],
+      "reason": "Incomplete condition adjustment",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R7",
+      "priority": 60,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R6",
+      "description": "R6: Cap principal refund/credit at paid - already_refunded; promotional holiday bonus tracked separately",
+      "source_stakeholder": "tomas",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q2",
+      "preconditions": [
+        "payout_calculated == True"
+      ],
+      "decision_logic": "Cap principal refund/credit at paid - already_refunded; promotional holiday bonus tracked separately",
+      "exceptions": [
+        "R5 shipping refund on company error; v2 promo bonus"
+      ],
+      "required_side_effects": [],
+      "reason": "Prevents principal over-refunding",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R6",
+      "priority": 70,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R5",
+      "description": "R5: Free label + shipping refund on company error; else $8.00 deducted once per return",
+      "source_stakeholder": "tomas",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q2",
+      "preconditions": [
+        "return_eligible == True"
+      ],
+      "decision_logic": "Free label + shipping refund on company error; else $8.00 deducted once per return",
+      "exceptions": [],
+      "required_side_effects": [
+        "payments_label"
+      ],
+      "reason": "Shipping & return label fee",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R5",
+      "priority": 80,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R8",
+      "description": "R8: Issue store credit only",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "order.gift == True"
+      ],
+      "decision_logic": "Issue store credit only",
+      "exceptions": [
+        "Defective replacement first"
+      ],
+      "required_side_effects": [
+        "payments_credit"
+      ],
+      "reason": "Gift recipient credit-only policy",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R8",
+      "priority": 90,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R1",
+      "description": "R1: Full refund to original payment method",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "days <= 30d (holiday 45d)"
+      ],
+      "decision_logic": "Full refund to original payment method",
+      "exceptions": [
+        "Gift -> R8"
+      ],
+      "required_side_effects": [
+        "payments_refund",
+        "payments_label"
+      ],
+      "reason": "Core return window",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R1",
+      "priority": 100,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R2",
+      "description": "R2: Offer store credit (+10% post-label bonus) or exchange; >60d decline",
+      "source_stakeholder": "rosa",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+      "preconditions": [
+        "window < days <= 60"
+      ],
+      "decision_logic": "Offer store credit (+10% post-label bonus) or exchange; >60d decline",
+      "exceptions": [
+        "Defective -> R3"
+      ],
+      "required_side_effects": [
+        "helpdesk_reply",
+        "helpdesk_set_status"
+      ],
+      "reason": "Late return credit/exchange option",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R2",
+      "priority": 110,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "R10",
+      "description": "R10: Wait for approval in #refund-approvals; exactly $150.00 does not require approval",
+      "source_stakeholder": "tomas",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q2",
+      "preconditions": [
+        "payout > $150.00"
+      ],
+      "decision_logic": "Wait for approval in #refund-approvals; exactly $150.00 does not require approval",
+      "exceptions": [],
+      "required_side_effects": [
+        "teamchat_request_approval",
+        "helpdesk_note"
+      ],
+      "reason": "Finance dual-control approval threshold",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R10",
+      "priority": 120,
+      "when": {},
+      "action": {}
+    },
+    {
+      "rule_id": "SYS-IDEMPOTENCY",
+      "description": "SYS-IDEMPOTENCY: Claim deterministic business key + retry 503s with backoff",
+      "source_stakeholder": "sam",
+      "source_conversation_ref": "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q3",
+      "preconditions": [
+        "mutating_call"
+      ],
+      "decision_logic": "Claim deterministic business key + retry 503s with backoff",
+      "exceptions": [],
+      "required_side_effects": [],
+      "reason": "Exactly-once money & side effects",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-SYS-IDEMPOTENCY",
+      "priority": 5,
+      "when": {},
+      "action": {}
+    }
+  ],
+  "decisions": [
+    {
+      "id": "R9",
+      "decision": "Ask for order ID or email; take no other action",
+      "reason": "Identity gate before lookup",
+      "is_default": false
+    },
+    {
+      "id": "R11",
+      "decision": "Hand to person with internal note and zero money move",
+      "reason": "Risk & safety escalation",
+      "is_default": false
+    },
+    {
+      "id": "R3",
+      "decision": "Replacement first; if OOS/declined refund + shipping with free label",
+      "reason": "1-year defect warranty overrides final sale",
+      "is_default": false
+    },
+    {
+      "id": "R4",
+      "decision": "Decline return",
+      "reason": "Clearance final sale",
+      "is_default": false
+    },
+    {
+      "id": "R12",
+      "decision": "Prorate kit paid cents by list price ratio (half-up)",
+      "reason": "Proportional kit refund",
+      "is_default": false
+    },
+    {
+      "id": "R7",
+      "decision": "Deduct 15% from incomplete item before label",
+      "reason": "Incomplete condition adjustment",
+      "is_default": false
+    },
+    {
+      "id": "R6",
+      "decision": "Cap principal refund/credit at paid - already_refunded; promotional holiday bonus tracked separately",
+      "reason": "Prevents principal over-refunding",
+      "is_default": false
+    },
+    {
+      "id": "R5",
+      "decision": "Free label + shipping refund on company error; else $8.00 deducted once per return",
+      "reason": "Shipping & return label fee",
+      "is_default": false
+    },
+    {
+      "id": "R8",
+      "decision": "Issue store credit only",
+      "reason": "Gift recipient credit-only policy",
+      "is_default": false
+    },
+    {
+      "id": "R1",
+      "decision": "Full refund to original payment method",
+      "reason": "Core return window",
+      "is_default": false
+    },
+    {
+      "id": "R2",
+      "decision": "Offer store credit (+10% post-label bonus) or exchange; >60d decline",
+      "reason": "Late return credit/exchange option",
+      "is_default": false
+    },
+    {
+      "id": "R10",
+      "decision": "Wait for approval in #refund-approvals; exactly $150.00 does not require approval",
+      "reason": "Finance dual-control approval threshold",
+      "is_default": false
+    },
+    {
+      "id": "SYS-IDEMPOTENCY",
+      "decision": "Claim deterministic business key + retry 503s with backoff",
+      "reason": "Exactly-once money & side effects",
+      "is_default": false
+    }
+  ],
+  "conflicts_resolved": [],
+  "explicit_defaults": [],
+  "evidence_references": [
+    "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q1",
+    "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q2",
+    "conversations/halden-trail_01a27f05-05e7-7466-920c-bbaf694cf962.jsonl#Q3"
+  ],
+  "learned_params": {
+    "domain": "returns_and_refunds",
+    "approval_limit_cents": 15000,
+    "approval_limit_confirmed": true,
+    "default_window_days": 30,
+    "window_confirmed": true,
+    "holiday_window_days": 45,
+    "late_window_days": 60,
+    "label_fee_cents": 800,
+    "incomplete_deduction_pct": 15,
+    "late_credit_bonus_pct": 10,
+    "promo_bonus_separate_from_principal_cap": true,
+    "reply_signature": "Halden Trail Support",
+    "approval_channel": "#refund-approvals",
+    "max_routine_returns_90d": 3
+  },
+  "success_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "services": [
+    "ask_person",
+    "helpdesk_customer_returns",
+    "helpdesk_get_ticket",
+    "helpdesk_note",
+    "helpdesk_reply",
+    "helpdesk_set_status",
+    "mark_build_complete",
+    "payments_credit",
+    "payments_exchange",
+    "payments_find_orders",
+    "payments_get_order",
+    "payments_label",
+    "payments_refund",
+    "payments_replacement",
+    "policy_list",
+    "policy_read",
+    "practice_reset",
+    "report_change_live",
+    "teamchat_get_approval",
+    "teamchat_post",
+    "teamchat_request_approval",
+    "view"
+  ]
+}

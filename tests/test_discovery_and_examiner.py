@@ -233,3 +233,109 @@ def test_real_release_gate_blocks_broken_app_and_supports_repair(tmp_path: Path)
         assert st2["state"] == "live", st2
         stages = [e["stage"] for e in app_rep.state.db.list_ledger_entries("run-repair")]
         assert "repair" in stages
+
+
+def test_unseen_mold_marks_unevidenced_facts_as_explicit_defaults(tmp_path: Path):
+    """policy_facts with no transcript/request-text backing become explicit defaults
+    with status/provenance/reason/risk; rules without stakeholder backing -> default."""
+    from harness.discovery import DiscoveryEngine, QAProvenance
+
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir(parents=True)
+    engine = DiscoveryEngine(conv_dir, "meal-desk", "run-def-1")
+
+    transcript = [
+        QAProvenance(
+            question_id="Q1",
+            person_id="aoife",
+            role="ops",
+            round_num=1,
+            question="policy?",
+            answer="Missing items get a refund within 7 days of delivery.",
+            conversation_ref="conversations/x.jsonl#Q1",
+            topic="policy",
+        )
+    ]
+    mold = engine._compile_mold(
+        brief={"request_text": "Automate the subscription box desk.", "people": []},
+        people=[],
+        discovered_tools=[],
+        transcript=transcript,
+        conflicts_resolved=[],
+        request_text="Automate the subscription box desk.",
+        client_name="Meal Desk",
+        virtual_now="2026-12-19T00:00:00Z",
+        policy_version="v1",
+        change_text=None,
+        prior_mold=None,
+        llm_rules=[
+            {
+                "rule_id": "R1",
+                "description": "Refund missing items within 7 days",
+                "source_stakeholder": "aoife",
+                "when": {},
+                "action": {"outcome": "refund", "service_calls": []},
+            },
+            {
+                "rule_id": "R2",
+                "description": "Office accounts receive credit",
+                "source_stakeholder": "nonexistent_person",
+                "when": {},
+                "action": {"outcome": "credit", "service_calls": []},
+            },
+        ],
+        llm_analysis={
+            "policy_facts": {
+                "delivery_days": ["monday"],
+                "missing_item_outcome": "refund",
+            }
+        },
+    )
+
+    default_fields = {d["field"] for d in mold.explicit_defaults}
+    assert "policy_facts.delivery_days" in default_fields
+    d = next(d for d in mold.explicit_defaults if d["field"] == "policy_facts.delivery_days")
+    assert d["status"] == "default" and d["provenance"] == "llm_analysis"
+    assert d["reason"].startswith("DEFAULT") and d["risk"]
+    assert "rule:R2" in default_fields
+    by_id = {r.rule_id: r for r in mold.rules}
+    assert by_id["R1"].status == "confirmed"
+    assert by_id["R2"].status == "default"
+
+
+def test_transcript_evidence_overrides_model_inference_and_records_conflict(tmp_path: Path):
+    """Stakeholder 'store credit' beats model 'refund' and the override is logged."""
+    from harness.discovery import DiscoveryEngine, QAProvenance
+
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir(parents=True)
+    engine = DiscoveryEngine(conv_dir, "meal-desk", "run-conf-1")
+    conflicts: list[dict] = []
+    mold = engine._compile_mold(
+        brief={"request_text": "Automate the box desk.", "people": []},
+        people=[],
+        discovered_tools=[],
+        transcript=[
+            QAProvenance(
+                question_id="Q1",
+                person_id="aoife",
+                role="ops",
+                round_num=1,
+                question="spoiled?",
+                answer="Spoiled items get store credit with a photo.",
+                conversation_ref="conversations/x.jsonl#Q1",
+                topic="policy",
+            )
+        ],
+        conflicts_resolved=conflicts,
+        request_text="Automate the box desk.",
+        client_name="Meal Desk",
+        virtual_now="2026-12-19T00:00:00Z",
+        policy_version="v1",
+        change_text=None,
+        prior_mold=None,
+        llm_rules=[],
+        llm_analysis={"policy_facts": {"spoiled_photo_outcome": "refund"}},
+    )
+    assert mold.learned_params["policy_facts"]["spoiled_photo_outcome"] == "credit"
+    assert any(c.get("field") == "policy_facts.spoiled_photo_outcome" for c in conflicts)

@@ -18,3 +18,5 @@
 | larkspur-pantry | v1 | `f6c77891305025ccfe82e0a8be4caa63cf9b5171` | 2026-12-19T18:24:40.901599+00:00 | `01a28f87-6ed4-730a-aecb-2f83c206159c` | https://github.com/ashuChufamo/verified-delivery-harness |
 | larkspur-pantry | v1 | `3b140db22b15b36a414bb204e3933fbf76bfd079` | 2026-12-19T20:14:12.049669+00:00 | `01a28fef-be8d-73d3-a51f-f019fdb68b54` | https://github.com/ashuChufamo/verified-delivery-harness |
 | larkspur-pantry | v1 | `e59903af877548cc1b887756e6c3aae9d02b7e9c` | 2026-12-19T21:23:24.559700+00:00 | `01a2902f-1a45-7776-9af0-b3af3c8d037c` | https://github.com/ashuChufamo/verified-delivery-harness |
+| larkspur-pantry | v1 | `4cc4be4f5b081cb17c774a8e258e011fc5b378bb` | 2026-12-19T22:51:56.956174+00:00 | `01a29080-46d4-7654-889d-d90d97c58b38` | https://github.com/ashuChufamo/verified-delivery-harness |
+| larkspur-pantry | v2 | `ad1dc8024fc835571fdfe5a2f292b4127e8166df` | 2026-12-19T23:09:21.511452+00:00 | `01a29080-46d4-7654-889d-d90d97c58b38` | https://github.com/ashuChufamo/verified-delivery-harness |

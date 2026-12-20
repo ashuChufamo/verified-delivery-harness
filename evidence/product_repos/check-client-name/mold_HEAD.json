@@ -1,0 +1,172 @@
+{
+  "product_id": "check-client-name",
+  "client_name": "check-client_name",
+  "domain": "general_operations",
+  "version": "v2",
+  "virtual_now": "2026-01-05T08:00:00+00:00",
+  "request_text": "check-request_text",
+  "business_objectives": [
+    "Automate routine workflow accurately with zero unauthorized side effects"
+  ],
+  "entities_and_relationships": [
+    {
+      "entity": "Request",
+      "relates_to": "Customer/Account"
+    },
+    {
+      "entity": "Approval",
+      "relates_to": "Request"
+    }
+  ],
+  "decision_precedence": [
+    "RULE-APPROVE-AND-FULFILL"
+  ],
+  "service_interfaces": [
+    {
+      "name": "domain_service",
+      "source": "brief_or_default"
+    },
+    {
+      "name": "teamchat",
+      "source": "brief_or_default"
+    }
+  ],
+  "permissions_and_approvals": {
+    "approval_limit_cents": 25000,
+    "approval_channel": "#approvals",
+    "strict_greater_than": true,
+    "untrusted_customer_text": true
+  },
+  "state_transitions": [
+    {
+      "from": "open",
+      "to": "deferred",
+      "trigger": "approval_required"
+    },
+    {
+      "from": "deferred",
+      "to": "solved",
+      "trigger": "approval.decided(approved=True)"
+    },
+    {
+      "from": "open",
+      "to": "with_person",
+      "trigger": "escalation_rule"
+    }
+  ],
+  "financial_constraints": {
+    "currency": "USD",
+    "arithmetic": "integer_cents",
+    "principal_cap_rule": "principal_payout <= paid - already_refunded",
+    "promo_bonus_separate": false,
+    "label_fee_cents": 0,
+    "late_credit_bonus_pct": 0
+  },
+  "scheduled_events": [
+    {
+      "kind": "schedule.*",
+      "behavior": "Acknowledge and execute periodic sweep idempotently using virtual_now"
+    }
+  ],
+  "failure_handling": {
+    "transient_http_codes": [
+      429,
+      502,
+      503,
+      504
+    ],
+    "retry_strategy": "exponential_backoff_within_deadline",
+    "idempotency": "transport(request_id) + business(idempotency_key)"
+  },
+  "acceptance_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "stakeholders": [],
+  "rules": [
+    {
+      "rule_id": "RULE-APPROVE-AND-FULFILL",
+      "description": "Fulfill eligible requests via domain_action; require approval in #approvals strictly above $250.00.",
+      "source_stakeholder": "brief",
+      "source_conversation_ref": "conversations/check-client-name_check-run_id.jsonl#brief",
+      "preconditions": [
+        "eligible == True"
+      ],
+      "decision_logic": "Compute net cents; if > 25000 request approval in #approvals, else fulfill immediately",
+      "exceptions": [
+        "Exactly $250.00 does not require approval"
+      ],
+      "required_side_effects": [],
+      "reason": "Primary fulfillment & dual-control threshold extracted from prose",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-RULE-FULFILL",
+      "priority": 50,
+      "when": {
+        "any": [
+          {
+            "eligible": true
+          },
+          {
+            "claim_amount_cents__gt": 0
+          },
+          {
+            "amount_cents__gt": 0
+          }
+        ]
+      },
+      "action": {
+        "outcome": "fulfilled",
+        "delivery_status": "handled",
+        "deduct_cents": 0,
+        "check_approval_threshold": true,
+        "service_calls": []
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "id": "RULE-APPROVE-AND-FULFILL",
+      "decision": "Compute net cents; if > 25000 request approval in #approvals, else fulfill immediately",
+      "reason": "Primary fulfillment & dual-control threshold extracted from prose",
+      "is_default": false
+    }
+  ],
+  "conflicts_resolved": [],
+  "explicit_defaults": [
+    {
+      "field": "approval_limit_cents",
+      "value": 25000,
+      "reason": "DEFAULT: Safe $250.00 approval limit when prose omitted an explicit threshold"
+    }
+  ],
+  "evidence_references": [],
+  "learned_params": {
+    "domain": "general_operations",
+    "approval_limit_cents": 25000,
+    "approval_limit_confirmed": true,
+    "default_window_days": 24,
+    "window_confirmed": true,
+    "holiday_window_days": 24,
+    "late_window_days": 60,
+    "label_fee_cents": 0,
+    "incomplete_deduction_pct": 0,
+    "late_credit_bonus_pct": 0,
+    "promo_bonus_separate_from_principal_cap": false,
+    "reply_signature": "Customer Support",
+    "approval_channel": "#approvals",
+    "max_routine_returns_90d": 999,
+    "fee_cents": 0,
+    "scheduled_kind": "schedule.*"
+  },
+  "success_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "services": [
+    "domain_service",
+    "teamchat"
+  ]
+}

@@ -732,11 +732,65 @@ class DiscoveryEngine:
         pf = params["policy_facts"]
         if qa_blob:
             if "store credit" in qa_blob or "credit note" in qa_blob:
+                if pf.get("spoiled_photo_outcome") not in (None, "credit"):
+                    conflicts_resolved.append({
+                        "field": "policy_facts.spoiled_photo_outcome",
+                        "model_value": pf.get("spoiled_photo_outcome"),
+                        "resolved_to": "credit",
+                        "basis": "stakeholder transcript explicitly mentions store credit/credit note",
+                    })
                 pf["spoiled_photo_outcome"] = "credit"
             if re.search(r"refunded? to (the |their |your )?card|refund.*to (the )?card", qa_blob):
                 pf.setdefault("missing_item_outcome", "refund")
             if re.search(r"only with a photo|photo (of|is) required|with a photo|attach(ed)? a photo", qa_blob):
                 pf.setdefault("photo_required_issue_types", ["spoiled", "damaged"])
+
+        # Evidence status for every learned fact: a value with no backing in the
+        # stakeholder transcript or client request text is an explicit default
+        # (marked, rationalized, unconfirmed) — never silently "confirmed".
+        request_blob = f"{request_text}\n{change_text or ''}".lower()
+        fact_evidence = {
+            "spoiled_photo_outcome": r"store credit|credit note|refund",
+            "missing_item_outcome": r"refund|credit",
+            "photo_required_issue_types": r"photo",
+            "contact_window_days": r"\d+\s*days?|week",
+            "min_notice_hours": r"\d+\s*(?:hours?|hrs?)\b.{0,40}notice|notice.{0,40}\d+\s*(?:hours?|hrs?)\b|notice\s+(?:period\s+)?(?:of\s+)?\d+",
+            "delivery_days": r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|deliver(?:y|ies)?\s+(?:on|days?|every)",
+            "cutoff_overrides": r"cut ?off|noon|12:?00|deadline",
+            "office_or_special_accounts": r"office|special account|b2b",
+            "intent_approval_limits": r"approval|limit",
+            "subscription_id_format": r"subscri",
+        }
+        llm_fact_keys = set((analysis.get("policy_facts") or {}).keys()) if analysis else set()
+        for fact_key, fact_val in sorted(pf.items()):
+            pat = fact_evidence.get(fact_key)
+            confirmed_by = None
+            if pat and re.search(pat, qa_blob):
+                confirmed_by = "stakeholder_transcript"
+            elif pat and re.search(pat, request_blob):
+                confirmed_by = "client_request_text"
+            if confirmed_by is None and not any(
+                d.get("field") == f"policy_facts.{fact_key}" for d in explicit_defaults
+            ):
+                explicit_defaults.append({
+                    "field": f"policy_facts.{fact_key}",
+                    "value": fact_val,
+                    "status": "default",
+                    "provenance": (
+                        "llm_analysis" if fact_key in llm_fact_keys
+                        else "prior_mold" if fact_key in prior_facts
+                        else "builtin_fallback"
+                    ),
+                    "reason": (
+                        "DEFAULT: no supporting evidence in stakeholder transcript or "
+                        "client request text; unverified inferred value"
+                    ),
+                    "risk": (
+                        "Client policy may differ; engine treats missing evidence "
+                        "conservatively (defers or asks rather than auto-acting) "
+                        "where the fact gates a money movement"
+                    ),
+                })
 
         # If brief or live LLM supplied structured rules, compile them; otherwise parse prose dynamically!
         brief_rules = llm_rules or brief.get("rules") or []
@@ -759,6 +813,7 @@ class DiscoveryEngine:
                     (t.conversation_ref for t in transcript if t.person_id == src_p),
                     f"{self.conv_rel_path}#brief",
                 )
+                src_backed = any(t.person_id == src_p for t in transcript)
                 raw_action = dict(raw_r.get("action", {}))
                 check_thr = bool(raw_action.get("check_approval_threshold"))
                 if check_thr:
@@ -782,6 +837,21 @@ class DiscoveryEngine:
                     norm_when[wk] = wv
                 if check_thr and not norm_when:
                     norm_when = {"ticket_id__ne": ""}
+                if not src_backed:
+                    explicit_defaults.append({
+                        "field": f"rule:{raw_r['rule_id']}",
+                        "value": str(raw_r.get("description", ""))[:200],
+                        "status": "default",
+                        "provenance": "llm_synthesis",
+                        "reason": (
+                            "DEFAULT: rule synthesized by model with no answer from its "
+                            "attributed stakeholder; unconfirmed"
+                        ),
+                        "risk": (
+                            "Synthesized policy may not match client intent; runtime "
+                            "defers or asks when the rule's parameters are undetermined"
+                        ),
+                    })
                 rules.append(
                     MoldRule(
                         rule_id=str(raw_r["rule_id"]),
@@ -793,7 +863,7 @@ class DiscoveryEngine:
                         exceptions=list(raw_r.get("exceptions", [])),
                         required_side_effects=list(raw_r.get("required_side_effects", [])),
                         reason=str(raw_r.get("reason", "Discovered from stakeholder conversation")),
-                        status="confirmed" if transcript else "default",
+                        status="confirmed" if src_backed else "default",
                         applicable_policy_version=policy_version,
                         check_id=f"CHK-{raw_r['rule_id']}",
                         priority=int(raw_r.get("priority", idx * 10)),

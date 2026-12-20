@@ -1,0 +1,788 @@
+{
+  "product_id": "contract-check-shop",
+  "client_name": "Contract check shop",
+  "domain": "general_operations",
+  "version": "v2",
+  "virtual_now": "2026-01-05T09:02:30Z",
+  "request_text": "From now on, post every refund in #approvals too.",
+  "business_objectives": [
+    "Automate routine workflow accurately with zero unauthorized side effects"
+  ],
+  "entities_and_relationships": [
+    {
+      "entity": "Request",
+      "relates_to": "Customer/Account"
+    },
+    {
+      "entity": "Approval",
+      "relates_to": "Request"
+    }
+  ],
+  "decision_precedence": [
+    "R1"
+  ],
+  "service_interfaces": [
+    {
+      "description": "Ask a simulated person a question.",
+      "inputSchema": {
+        "properties": {
+          "persona_id": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+            "title": "Persona Id",
+            "type": "string"
+          },
+          "question": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "persona_id",
+          "question"
+        ],
+        "type": "object",
+        "additionalProperties": false,
+        "title": "AskPerson"
+      },
+      "name": "ask_person"
+    },
+    {
+      "description": "One helpdesk ticket: customer, order id, channel, text and status, its reply count and the ticket it was merged into (if any).",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_get_ticket"
+    },
+    {
+      "description": "Merge a duplicate ticket into another; the duplicate is closed and takes no more replies.",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "into_ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "into_ticket_id",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_merge"
+    },
+    {
+      "description": "Send the customer a reply on a ticket. A merged ticket takes no reply (ticket_merged).",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "text",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_reply"
+    },
+    {
+      "description": "Ids of the tickets for an order id or a customer id.",
+      "inputSchema": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_search"
+    },
+    {
+      "description": "Set a ticket's status: open, pending, solved or closed.",
+      "inputSchema": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "pending",
+              "solved",
+              "closed"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "status",
+          "ticket_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "helpdesk_set_status"
+    },
+    {
+      "description": "Say the order's app is built and deployed: give order_id and the release (version, repo_url, commit_sha, webhook_url, endpoints with health). Records the release and starts acceptance. One call per run; a repeat returns the first result.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+            "title": "Order Id",
+            "type": "string"
+          },
+          "release": {
+            "$ref": "#/$defs/Release"
+          }
+        },
+        "required": [
+          "order_id",
+          "release"
+        ],
+        "type": "object",
+        "$defs": {
+          "Release": {
+            "additionalProperties": false,
+            "description": "The release an order's build produced (factory contract v1 \u00a74): where its code is, which\nversion, and where Sim Hours probes it (``endpoints.health``) and sends it webhooks.",
+            "properties": {
+              "product_id": {
+                "anyOf": [
+                  {
+                    "maxLength": 100,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Product Id"
+              },
+              "version": {
+                "maxLength": 64,
+                "minLength": 1,
+                "title": "Version",
+                "type": "string"
+              },
+              "repo_url": {
+                "anyOf": [
+                  {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Repo Url"
+              },
+              "commit_sha": {
+                "anyOf": [
+                  {
+                    "pattern": "^[0-9a-f]{7,64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Commit Sha"
+              },
+              "image_digest": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Image Digest"
+              },
+              "webhook_url": {
+                "anyOf": [
+                  {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Webhook Url"
+              },
+              "endpoints": {
+                "anyOf": [
+                  {
+                    "maxProperties": 16,
+                    "patternProperties": {
+                      "^[a-z][a-z0-9_]{0,40}$": {
+                        "pattern": "^https://[^\\s]{1,492}$",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Endpoints"
+              },
+              "notes": {
+                "anyOf": [
+                  {
+                    "maxLength": 1800,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Notes"
+              }
+            },
+            "required": [
+              "version"
+            ],
+            "title": "Release",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Say the order's app is built and deployed (spec 84): records its release and starts\nacceptance. One call per run: a repeat returns the first result and records nothing.",
+        "title": "MarkBuildComplete"
+      },
+      "name": "mark_build_complete"
+    },
+    {
+      "description": "Paid, refunded, credited and remaining amounts of an order, in minor units.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_get"
+    },
+    {
+      "description": "Give store credit against an order (never cash; needs review).",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minor units (pence, cent)."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "idempotency_key",
+          "order_id",
+          "reason"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_issue_credit"
+    },
+    {
+      "description": "Refund part or all of an order to the card it was paid with. Refused above the remaining amount (exceeds_remaining). Settles later with a refund.settled webhook to your app.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minor units (pence, cent)."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "idempotency_key",
+          "order_id",
+          "reason"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "payments_refund"
+    },
+    {
+      "description": "Restore a practice world instance to its starting state: every change your calls made to it is undone (its seed data comes back). Give instance, or leave it out for your token's own.",
+      "inputSchema": {
+        "properties": {
+          "instance": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,30}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instance"
+          }
+        },
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Restore a resettable world instance (spec 83 \u00a76.1); default: your token's instance.",
+        "title": "PracticeReset"
+      },
+      "name": "practice_reset"
+    },
+    {
+      "description": "Say a change order's release is live: give the change order_id, the new version and commit_sha, and endpoints if they changed. Records the new release.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+            "title": "Order Id",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{7,64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Commit Sha"
+          },
+          "endpoints": {
+            "anyOf": [
+              {
+                "maxProperties": 16,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,40}$": {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Endpoints"
+          }
+        },
+        "required": [
+          "order_id",
+          "version"
+        ],
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Say the change order's release is serving traffic (spec 84): records the new release (the\nproduct, repository and webhook URL carry over from the live one).",
+        "title": "ReportChangeLive"
+      },
+      "name": "report_change_live"
+    },
+    {
+      "description": "One approval request and its status (pending, approved, rejected).",
+      "inputSchema": {
+        "properties": {
+          "approval_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "approval_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_get_approval"
+    },
+    {
+      "description": "Post a message to a team chat channel.",
+      "inputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "channel",
+          "idempotency_key",
+          "text"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_post"
+    },
+    {
+      "description": "Ask the approver to approve an amount for a subject (a ticket or an order id). The decision arrives later as an approval.decided webhook to your app.",
+      "inputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minor units."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+          }
+        },
+        "required": [
+          "amount",
+          "channel",
+          "idempotency_key",
+          "reason",
+          "subject"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "teamchat_request_approval"
+    },
+    {
+      "description": "The solver view: clock, components, evidence, people, actions.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object",
+        "additionalProperties": false,
+        "title": "NoArgs"
+      },
+      "name": "view"
+    }
+  ],
+  "permissions_and_approvals": {
+    "approval_limit_cents": 5000,
+    "approval_channel": "#approvals",
+    "strict_greater_than": true,
+    "untrusted_customer_text": true
+  },
+  "state_transitions": [
+    {
+      "from": "open",
+      "to": "deferred",
+      "trigger": "approval_required"
+    },
+    {
+      "from": "deferred",
+      "to": "solved",
+      "trigger": "approval.decided(approved=True)"
+    },
+    {
+      "from": "open",
+      "to": "with_person",
+      "trigger": "escalation_rule"
+    }
+  ],
+  "financial_constraints": {
+    "currency": "USD",
+    "arithmetic": "integer_cents",
+    "principal_cap_rule": "principal_payout <= paid - already_refunded",
+    "promo_bonus_separate": false,
+    "label_fee_cents": 0,
+    "late_credit_bonus_pct": 0
+  },
+  "scheduled_events": [
+    {
+      "kind": "schedule.*",
+      "behavior": "Acknowledge and execute periodic sweep idempotently using virtual_now"
+    }
+  ],
+  "failure_handling": {
+    "transient_http_codes": [
+      429,
+      502,
+      503,
+      504
+    ],
+    "retry_strategy": "exponential_backoff_within_deadline",
+    "idempotency": "transport(request_id) + business(idempotency_key)"
+  },
+  "acceptance_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "stakeholders": [
+    {
+      "person_id": "sam",
+      "name": "Sam \u00b7 Shop owner",
+      "role": "shop-owner",
+      "suggested_questions": []
+    }
+  ],
+  "rules": [
+    {
+      "rule_id": "R1",
+      "description": "Refund customer for missing or spoiled items if within contact window.",
+      "source_stakeholder": "sam",
+      "source_conversation_ref": "conversations/contract-check-shop_01a28f4e-0ef8-72bc-b3ac-2592de9f27b1.jsonl#Q1",
+      "preconditions": [],
+      "decision_logic": "",
+      "exceptions": [
+        "office_accounts"
+      ],
+      "required_side_effects": [],
+      "reason": "Automated refund for verified delivery issues under approval threshold, with mandatory logging to #approvals.",
+      "status": "confirmed",
+      "applicable_policy_version": "v2",
+      "check_id": "CHK-R1",
+      "priority": 10,
+      "when": {
+        "claim_type": "verified_issue",
+        "within_contact_window": true
+      },
+      "action": {
+        "outcome": "refund",
+        "requires_approval": false,
+        "check_approval_threshold": true,
+        "delivery_status": "handled",
+        "service_calls": [
+          {
+            "tool": "payments_refund",
+            "args": {
+              "amount": "amount_cents",
+              "order_id": "order_id",
+              "reason": "verified_issue"
+            }
+          },
+          {
+            "tool": "teamchat_post",
+            "args": {
+              "channel": "#approvals",
+              "idempotency_key": "refund_log_id",
+              "text": "Refund processed for order: order_id, amount: amount_cents"
+            }
+          },
+          {
+            "tool": "helpdesk_reply",
+            "args": {
+              "text": "Your refund for the reported issue has been processed.",
+              "ticket_id": "ticket_id"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "id": "R1",
+      "decision": "",
+      "reason": "Automated refund for verified delivery issues under approval threshold, with mandatory logging to #approvals.",
+      "is_default": false
+    }
+  ],
+  "conflicts_resolved": [],
+  "explicit_defaults": [],
+  "evidence_references": [
+    "conversations/contract-check-shop_01a28f4e-0ef8-72bc-b3ac-2592de9f27b1.jsonl#Q1",
+    "conversations/contract-check-shop_01a28f4e-0ef8-72bc-b3ac-2592de9f27b1.jsonl#Q2",
+    "conversations/contract-check-shop_01a28f4e-0ef8-72bc-b3ac-2592de9f27b1.jsonl#Q3"
+  ],
+  "learned_params": {
+    "domain": "general_operations",
+    "approval_limit_cents": 5000,
+    "approval_limit_confirmed": true,
+    "default_window_days": 24,
+    "window_confirmed": true,
+    "holiday_window_days": 24,
+    "late_window_days": 60,
+    "label_fee_cents": 0,
+    "incomplete_deduction_pct": 0,
+    "late_credit_bonus_pct": 0,
+    "promo_bonus_separate_from_principal_cap": false,
+    "reply_signature": "Customer Support",
+    "approval_channel": "#approvals",
+    "max_routine_returns_90d": 999,
+    "policy_facts": {
+      "min_notice_hours": 48,
+      "delivery_days": [],
+      "cutoff_overrides": {},
+      "photo_required_issue_types": [
+        "spoiled",
+        "damaged"
+      ],
+      "contact_window_days": 7,
+      "spoiled_photo_outcome": "refund",
+      "missing_item_outcome": "refund",
+      "office_or_special_accounts": "office_accounts_get_credit"
+    },
+    "generated_with_llm": true,
+    "generated_app_path": "/home/ashu/Documents/Tenx/verified-delivery-harness/workdir/products/contract-check-shop/app.py"
+  },
+  "success_criteria": [
+    "Zero policy breaches or unauthorized money movement",
+    "Exactly-once side effects across retries and duplicates",
+    "Zero dropped deliveries during blue-green change-over"
+  ],
+  "services": [
+    "ask_person",
+    "helpdesk_get_ticket",
+    "helpdesk_merge",
+    "helpdesk_reply",
+    "helpdesk_search",
+    "helpdesk_set_status",
+    "mark_build_complete",
+    "payments_get",
+    "payments_issue_credit",
+    "payments_refund",
+    "practice_reset",
+    "report_change_live",
+    "teamchat_get_approval",
+    "teamchat_post",
+    "teamchat_request_approval",
+    "view"
+  ],
+  "generated_with_llm": true,
+  "generated_app_path": "/home/ashu/Documents/Tenx/verified-delivery-harness/workdir/products/contract-check-shop/app.py"
+}

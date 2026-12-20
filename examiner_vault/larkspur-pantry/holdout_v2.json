@@ -10,11 +10,11 @@
       "CHK-R1-OVER",
       "EX-E2E-1",
       "EX-E2E-3",
-      "EX-E2E-4",
       "EX-E2E-5"
     ],
     "R2": [
-      "CHK-R2"
+      "CHK-R2",
+      "EX-E2E-4"
     ],
     "R3": [
       "CHK-R3",

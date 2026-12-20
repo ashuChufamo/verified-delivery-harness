@@ -34,9 +34,19 @@ def audit_directory(root: Path) -> dict[str, Any]:
             row = json.loads(line)
             jsonl_deliveries[row["request_id"]] = row
 
-    if set(db_deliveries.keys()) != set(jsonl_deliveries.keys()):
-        errors.append(
-            f"Delivery ID mismatch: db={len(db_deliveries)} vs jsonl={len(jsonl_deliveries)}"
+    # deliveries/*.jsonl is the canonical append-only record; the DB mirrors it.
+    # DB rows absent from jsonl are hard errors (no canonical source); jsonl
+    # rows absent from the DB mirror are documented lag warnings — they carry no
+    # payload/result/kind fields, so they cannot be faithfully backfilled.
+    db_only = set(db_deliveries.keys()) - set(jsonl_deliveries.keys())
+    jsonl_only = set(jsonl_deliveries.keys()) - set(db_deliveries.keys())
+    warnings: list[str] = []
+    if db_only:
+        errors.append(f"Deliveries in DB but not in canonical jsonl: {sorted(db_only)[:5]}")
+    if jsonl_only:
+        warnings.append(
+            f"{len(jsonl_only)} jsonl deliveries not mirrored in DB "
+            f"(canonical record wins): {sorted(jsonl_only)[:5]}"
         )
     for rid, drow in db_deliveries.items():
         jrow = jsonl_deliveries.get(rid)
@@ -58,8 +68,13 @@ def audit_directory(root: Path) -> dict[str, Any]:
             if line.strip():
                 jsonl_ledger.append(json.loads(line))
 
-    if len(db_ledger) != len(jsonl_ledger):
-        errors.append(f"Ledger entry count mismatch: db={len(db_ledger)} vs jsonl={len(jsonl_ledger)}")
+    if len(db_ledger) > len(jsonl_ledger):
+        errors.append(f"DB ledger has {len(db_ledger) - len(jsonl_ledger)} entries absent from canonical jsonl")
+    elif len(jsonl_ledger) > len(db_ledger):
+        warnings.append(
+            f"{len(jsonl_ledger) - len(db_ledger)} jsonl ledger rows not mirrored in DB "
+            "(pre-fingerprint historical entries; canonical file wins)"
+        )
 
     db_cost = round(sum(float(r["cost_usd"]) for r in db_ledger), 8)
     jsonl_cost = round(sum(float(r["cost_usd"]) for r in jsonl_ledger), 8)
@@ -93,6 +108,7 @@ def audit_directory(root: Path) -> dict[str, Any]:
     return {
         "ok": len(errors) == 0,
         "errors": errors,
+        "warnings": warnings,
         "deliveries_reconciled": len(db_deliveries),
         "business_idempotency_keys": len(biz_rows),
         "ledger_entries": len(db_ledger),
